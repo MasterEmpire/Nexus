@@ -114,9 +114,13 @@ fun ConduitIDE(viewModel: ConduitViewModel) {
                             Column {
                                 val titleText = when (viewModel.currentView) {
                                     "chat" -> viewModel.sessions.find { it.first == viewModel.currentSessionId }?.second ?: "New Conversation"
+                                    "explorer" -> viewModel.explorerCategory ?: "Nexus Explorer"
+                                    "manual" -> "Manual Lab"
+                                    "terminal" -> "Python REPL"
+                                    "interpreter" -> "Interpreter"
                                     "settings" -> "Settings"
                                     "pip" -> "Package Manager"
-                                    else -> "Conduit AI"
+                                    else -> "Nexus"
                                 }
                                 Text(
                                     text = titleText,
