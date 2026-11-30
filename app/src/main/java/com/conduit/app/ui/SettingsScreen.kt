@@ -16,6 +16,13 @@ import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -396,6 +403,88 @@ fun SettingsScreen(viewModel: ConduitViewModel) {
                         checkedTrackColor = Color(0xFF00E5FF)
                     )
                 )
+            }
+        }
+        Spacer(modifier = Modifier.height(24.dp))
+
+        Text(
+            text = "STORAGE & CACHE",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.primary,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.padding(bottom = 8.dp)
+        )
+
+        var cacheRefreshTick by remember { mutableIntStateOf(0) }
+        var cacheBytes by remember { mutableLongStateOf(0L) }
+        LaunchedEffect(cacheRefreshTick) {
+            cacheBytes = withContext(Dispatchers.IO) {
+                fun dirSize(f: java.io.File): Long {
+                    if (!f.exists()) return 0L
+                    if (!f.isDirectory) return f.length()
+                    return f.listFiles()?.sumOf { dirSize(it) } ?: 0L
+                }
+                dirSize(context.cacheDir)
+            }
+        }
+
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            colors = CardDefaults.cardColors(containerColor = Color(0xFF161B22)),
+            shape = RoundedCornerShape(16.dp),
+            border = androidx.compose.foundation.BorderStroke(1.dp, Color.White.copy(alpha = 0.08f))
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .background(Color(0xFF00E5FF).copy(alpha = 0.14f), RoundedCornerShape(10.dp)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.CleaningServices,
+                        contentDescription = null,
+                        tint = Color(0xFF00E5FF),
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+
+                Spacer(modifier = Modifier.width(12.dp))
+
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "App Cache",
+                        color = Color.White,
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 15.sp
+                    )
+                    Text(
+                        text = "Using ${FileScanner.formatSize(cacheBytes)} (ZIP previews & temp files)",
+                        color = Color.Gray,
+                        fontSize = 12.sp
+                    )
+                }
+
+                Button(
+                    onClick = {
+                        val freed = viewModel.clearAppCache(context)
+                        cacheRefreshTick++
+                        Toast.makeText(
+                            context,
+                            "Cleared ${FileScanner.formatSize(freed)}",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    },
+                    enabled = cacheBytes > 0L,
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF21262D))
+                ) {
+                    Text("Clear", color = Color(0xFF00E5FF), fontWeight = FontWeight.Bold)
+                }
             }
         }
 Spacer(modifier = Modifier.height(24.dp))
