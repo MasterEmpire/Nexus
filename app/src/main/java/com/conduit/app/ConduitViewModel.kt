@@ -200,6 +200,7 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
     var isExtractionMode by mutableStateOf(savedStateHandle.get<Boolean>("isExtractionMode") ?: false)
         private set
 
+    var extractIntoSubfolder by mutableStateOf(false)
     var showExtractionConflictDialog by mutableStateOf(false)
     var extractionConflicts by mutableStateOf<List<String>>(emptyList())
 
@@ -281,11 +282,15 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
     var defaultBootSection by mutableStateOf("File Manager")
         private set
 
+    var showHiddenFiles by mutableStateOf(false)
+        private set
+
     fun loadSettings(context: android.content.Context) {
         appContext = context.applicationContext
         val prefs = context.getSharedPreferences("conduit_settings", android.content.Context.MODE_PRIVATE)
         executionProfile = prefs.getString("exec_profile", "Standard") ?: "Standard"
         defaultBootSection = prefs.getString("default_boot_section", "File Manager") ?: "File Manager"
+        showHiddenFiles = prefs.getBoolean("show_hidden_files", false)
         val savedSort = prefs.getString("explorer_sort_order", SortOrder.DATE_NEW.name)
         currentSortOrder = try {
             SortOrder.valueOf(savedSort ?: SortOrder.DATE_NEW.name)
@@ -393,6 +398,13 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
         defaultBootSection = section
         context.getSharedPreferences("conduit_settings", android.content.Context.MODE_PRIVATE)
             .edit().putString("default_boot_section", section).apply()
+    }
+    fun updateShowHiddenFiles(context: android.content.Context, show: Boolean) {
+        showHiddenFiles = show
+        folderCountCache.clear()
+        context.getSharedPreferences("conduit_settings", android.content.Context.MODE_PRIVATE)
+            .edit().putBoolean("show_hidden_files", show).apply()
+        refreshCurrentExplorerView(context)
     }
 
     fun updateExecutionProfile(context: android.content.Context, profile: String) {
@@ -752,7 +764,7 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
 
     fun refreshDashboard(context: android.content.Context) {
         viewModelScope.launch(Dispatchers.IO) {
-            val recent = FileScanner.getRecentFiles(context).take(5)
+            val recent = FileScanner.getRecentFiles(context, showHiddenFiles).take(5)
             withContext(Dispatchers.Main) {
                 dashboardRecentFiles = recent
                 updateStorageStats()
@@ -787,7 +799,7 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
                     isScanningExplorer = true
                     viewModelScope.launch(Dispatchers.IO) {
                         val target = if (explorerPath != "/storage/emulated/0") explorerPath else null
-                        val results = FileScanner.searchFilesNative(context, searchQuery, target)
+                        val results = FileScanner.searchFilesNative(context, searchQuery, target, showHiddenFiles)
                         val sorted = sortWithPins(results)
                         withContext(Dispatchers.Main) {
                             explorerFiles = sorted
@@ -823,7 +835,7 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
                     FileScanner.getZipContents(zipPath, internal)
                 }
             } else {
-                val results = FileScanner.getDirectoryContents(path, currentSortOrder, folderCountCache)
+                val results = FileScanner.getDirectoryContents(path, currentSortOrder, folderCountCache, showHiddenFiles)
                 if (context != null) {
                     saveFolderCache(context)
                 }
@@ -842,7 +854,7 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
         isScanningExplorer = true
         viewModelScope.launch(Dispatchers.IO) {
             val results = when (cat) {
-                "Recent Files" -> FileScanner.getRecentFiles(context)
+                "Recent Files" -> FileScanner.getRecentFiles(context, showHiddenFiles)
                 "Favorites" -> {
                     val validPaths = favoritePaths.filter { File(it).exists() }.toSet()
                     validPaths.mapNotNull { path ->
@@ -870,11 +882,11 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
                 "Images", "Videos", "Audio" -> FileScanner.getMediaFiles(context, cat)
                 "Internal Storage" -> {
                     explorerPath = "/storage/emulated/0"
-                    FileScanner.getDirectoryContents(explorerPath, currentSortOrder, folderCountCache)
+                    FileScanner.getDirectoryContents(explorerPath, currentSortOrder, folderCountCache, showHiddenFiles)
                 }
                 "Downloads" -> {
                     explorerPath = "/storage/emulated/0/Download"
-                    FileScanner.getDirectoryContents(explorerPath, currentSortOrder, folderCountCache)
+                    FileScanner.getDirectoryContents(explorerPath, currentSortOrder, folderCountCache, showHiddenFiles)
                 }
                 else -> {
                     val python = com.chaquo.python.Python.getInstance()
@@ -1346,6 +1358,61 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
         }
     }
 
+    var viewingImageTitle by mutableStateOf<String?>(null)
+    var viewingImageFile by mutableStateOf<File?>(null)
+    var viewingImageGallery by mutableStateOf<List<FileItem>>(emptyList())
+    var viewingImageIndex by mutableIntStateOf(0)
+
+    private fun isImageFile(fileName: String): Boolean {
+        val ext = fileName.substringAfterLast('.', "").lowercase()
+        return ext in setOf("jpg", "jpeg", "png", "webp", "gif", "bmp", "heic")
+    }
+
+    fun openImageViewer(context: android.content.Context, item: FileItem) {
+        val imagesInFolder = explorerFiles.filter { !it.path.endsWith("/") && isImageFile(it.name) }
+        val gallery = if (imagesInFolder.any { it.path == item.path }) imagesInFolder else listOf(item)
+        viewingImageGallery = gallery
+        viewingImageIndex = gallery.indexOfFirst { it.path == item.path }.coerceAtLeast(0)
+        loadImageForViewer(context, item)
+    }
+
+    fun stepImageViewer(context: android.content.Context, delta: Int) {
+        val nextIdx = viewingImageIndex + delta
+        if (nextIdx in viewingImageGallery.indices) {
+            viewingImageIndex = nextIdx
+            loadImageForViewer(context, viewingImageGallery[nextIdx])
+        }
+    }
+
+    private fun loadImageForViewer(context: android.content.Context, item: FileItem) {
+        viewingImageTitle = item.name
+        if (!item.path.contains("!/")) {
+            viewingImageFile = File(item.path)
+            return
+        }
+        viewingImageFile = null
+        viewModelScope.launch(Dispatchers.IO) {
+            val cached = ZipArchiveManager.materializeFileForEdit(context, item.path)
+            withContext(Dispatchers.Main) {
+                if (viewingImageTitle == item.name) {
+                    if (cached != null) {
+                        viewingImageFile = cached
+                    } else {
+                        android.widget.Toast.makeText(context, "Cannot load image from archive", android.widget.Toast.LENGTH_SHORT).show()
+                        closeImageViewer()
+                    }
+                }
+            }
+        }
+    }
+
+    fun closeImageViewer() {
+        viewingImageTitle = null
+        viewingImageFile = null
+        viewingImageGallery = emptyList()
+        viewingImageIndex = 0
+    }
+
     private fun isEditableTextFile(fileName: String): Boolean {
         val lower = fileName.lowercase()
         val ext = lower.substringAfterLast('.', "")
@@ -1373,6 +1440,8 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
                 val entryFileName = fileItem.path.substringAfterLast('/')
                 if (entryFileName.lowercase().endsWith(".zip")) {
                     loadFolder("${fileItem.path}!/")
+                } else if (isImageFile(entryFileName)) {
+                    openImageViewer(context, fileItem)
                 } else if (isEditableTextFile(entryFileName)) {
                     isDataLoading = true
                     viewModelScope.launch(Dispatchers.IO) {
@@ -1460,6 +1529,8 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
 
             if (ext == "apk") {
                 installApkFile(context, file)
+            } else if (isImageFile(file.name)) {
+                openImageViewer(context, fileItem)
             } else if (isEditableTextFile(file.name)) {
                 openFileForEditing(file)
             } else {
@@ -1616,6 +1687,7 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
     fun cancelExtraction() {
         updateExtractionQueue(emptyList())
         updateExtractionMode(false)
+        extractIntoSubfolder = false
     }
 
     fun prepareTransfer(isMove: Boolean) {
@@ -1768,11 +1840,27 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
         }
     }
 
+    private fun resolveItemExtractDestDir(baseDestDir: File, item: FileItem, useSubfolder: Boolean): File {
+        if (!useSubfolder) return baseDestDir
+        val sourceArchive = if (item.path.contains("!/")) {
+            ZipArchiveManager.getRootArchivePath(item.path)
+        } else {
+            item.path
+        }
+        val folderName = File(sourceArchive).name
+            .removeSuffix(".zip")
+            .removeSuffix(".ZIP")
+            .ifBlank { "Extracted" }
+        return File(baseDestDir, folderName)
+    }
+
     private fun detectExtractionConflicts(context: android.content.Context): List<String> {
-        val destDir = resolveDestinationDirectory()
+        val baseDestDir = resolveDestinationDirectory()
+        val useSubfolder = extractIntoSubfolder
         val conflicts = mutableSetOf<String>()
 
         extractionQueue.forEach { item ->
+            val destDir = resolveItemExtractDestDir(baseDestDir, item, useSubfolder)
             val isVirtual = item.path.contains("!/")
             if (isVirtual) {
                 val (archiveLayer, rawInternal) = ZipArchiveManager.splitVirtualPath(item.path)
@@ -2177,10 +2265,12 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
     }
 
     fun executeExtraction(context: android.content.Context, resolution: ConflictResolution = ConflictResolution.REPLACE) {
-        val destDir = resolveDestinationDirectory()
+        val baseDestDir = resolveDestinationDirectory()
+        val useSubfolder = extractIntoSubfolder
         val items = extractionQueue
         updateExtractionMode(false)
         updateExtractionQueue(emptyList())
+        extractIntoSubfolder = false
         showExtractionConflictDialog = false
         extractionConflicts = emptyList()
 
@@ -2196,12 +2286,14 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
             val errorMessages = mutableListOf<String>()
 
             try {
-                if (!destDir.exists() && !destDir.mkdirs()) {
-                    throw Exception("Cannot create destination folder ${destDir.name}")
-                }
-                val destCanon = destDir.canonicalPath
-
                 items.forEach { item ->
+                    val destDir = resolveItemExtractDestDir(baseDestDir, item, useSubfolder)
+                    if (!destDir.exists() && !destDir.mkdirs()) {
+                        errorMessages.add("Cannot create folder ${destDir.name}")
+                        return@forEach
+                    }
+                    val destCanon = destDir.canonicalPath
+
                     val isVirtual = item.path.contains("!/")
                     if (isVirtual) {
                         try {
