@@ -282,6 +282,7 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
         private set
 
     fun loadSettings(context: android.content.Context) {
+        appContext = context.applicationContext
         val prefs = context.getSharedPreferences("conduit_settings", android.content.Context.MODE_PRIVATE)
         executionProfile = prefs.getString("exec_profile", "Standard") ?: "Standard"
         defaultBootSection = prefs.getString("default_boot_section", "File Manager") ?: "File Manager"
@@ -409,13 +410,32 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
         savedStateHandle["isExtractionMode"] = enabled
     }
 
-    // Editor State
+    // Editor & Archive Edit State
+    private var appContext: android.content.Context? = null
     var editingFile by mutableStateOf<File?>(null)
+    var editingVirtualPath by mutableStateOf<String?>(null)
+    var hasUnsavedZipChanges by mutableStateOf(false)
+    var modifiedZipRootPath by mutableStateOf<String?>(null)
+    var modifiedZipChangeCount by mutableIntStateOf(0)
+    var showSaveZipDialog by mutableStateOf(false)
     var editorText = ""
     var editorLines by mutableStateOf<List<String>>(emptyList())
     var hasUnsavedChanges by mutableStateOf(false)
     private var recoveryFile: File? = null
     var isEditLocked by mutableStateOf(true)
+
+    fun syncZipEditState() {
+        val roots = ZipArchiveManager.getModifiedRootArchives()
+        hasUnsavedZipChanges = roots.isNotEmpty()
+        val activeRoot = if (explorerPath.contains("!/")) {
+            val currentRoot = ZipArchiveManager.getRootArchivePath(explorerPath)
+            if (currentRoot in roots) currentRoot else roots.firstOrNull()
+        } else {
+            roots.firstOrNull()
+        }
+        modifiedZipRootPath = activeRoot
+        modifiedZipChangeCount = activeRoot?.let { ZipArchiveManager.getChangeCount(it) } ?: 0
+    }
     var executionResult by mutableStateOf<String?>(null)
     var highlightedPath by mutableStateOf<String?>(null)
     var chatInput by mutableStateOf("")
@@ -783,6 +803,7 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
     }
 
     fun loadExplorerFolder(path: String, context: android.content.Context? = null) {
+        if (context != null) appContext = context.applicationContext
         if (explorerCategory != "Internal Storage" && explorerCategory != null) {
             explorerReturnCategory = explorerCategory
             explorerEntryPath = path
@@ -790,11 +811,17 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
         explorerCategory = "Internal Storage"
         explorerPath = path
         isScanningExplorer = true
+        syncZipEditState()
+        val ctx = context ?: appContext
         viewModelScope.launch(Dispatchers.IO) {
             val rawResults = if (path.contains("!/")) {
-                val zipPath = path.substringBefore("!/")
-                val internal = path.substringAfter("!/")
-                FileScanner.getZipContents(zipPath, internal)
+                if (ctx != null) {
+                    ZipArchiveManager.listDirectory(ctx, path, currentSortOrder)
+                } else {
+                    val zipPath = path.substringBefore("!/")
+                    val internal = path.substringAfter("!/")
+                    FileScanner.getZipContents(zipPath, internal)
+                }
             } else {
                 val results = FileScanner.getDirectoryContents(path, currentSortOrder, folderCountCache)
                 if (context != null) {
@@ -1118,6 +1145,33 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
     }
 
     fun renameFile(context: android.content.Context, oldPath: String, newName: String, onComplete: () -> Unit) {
+        if (oldPath.contains("!/")) {
+            viewModelScope.launch(Dispatchers.IO) {
+                try {
+                    val (layer, rawInt) = ZipArchiveManager.splitVirtualPath(oldPath)
+                    val norm = ZipArchiveManager.normalizeEntryPath(rawInt)
+                    val parent = norm.substringBeforeLast('/', "")
+                    val cleanName = ZipArchiveManager.normalizeEntryPath(newName)
+                    if (cleanName.isEmpty() || cleanName.contains('/')) throw Exception("Invalid name")
+                    val targetVirtual = if (parent.isEmpty()) "$layer!/$cleanName" else "$layer!/$parent/$cleanName"
+                    if (ZipArchiveManager.entryExists(context, targetVirtual)) {
+                        throw Exception("File already exists")
+                    }
+                    ZipArchiveManager.stageRename(oldPath, cleanName)
+                    withContext(Dispatchers.Main) {
+                        syncZipEditState()
+                        android.widget.Toast.makeText(context, "Staged rename to $cleanName", android.widget.Toast.LENGTH_SHORT).show()
+                        onComplete()
+                    }
+                } catch (e: Exception) {
+                    withContext(Dispatchers.Main) {
+                        android.widget.Toast.makeText(context, "Error: ${e.localizedMessage}", android.widget.Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+            return
+        }
+
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val oldFile = File(oldPath)
@@ -1171,14 +1225,20 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
         val filesToDelete = selectedFiles.toList()
         viewModelScope.launch(Dispatchers.IO) {
             var successCount = 0
+            var virtualCount = 0
             val deletedPaths = mutableSetOf<String>()
             filesToDelete.forEach { item ->
-                val file = File(item.path)
-                if (if (file.isDirectory) file.deleteRecursively() else file.delete()) {
-                    successCount++
-                    deletedPaths.add(item.path)
+                if (item.path.contains("!/")) {
+                    ZipArchiveManager.stageDelete(item.path)
+                    virtualCount++
+                } else {
+                    val file = File(item.path)
+                    if (if (file.isDirectory) file.deleteRecursively() else file.delete()) {
+                        successCount++
+                        deletedPaths.add(item.path)
+                    }
+                    android.media.MediaScannerConnection.scanFile(context, arrayOf(item.path), null, null)
                 }
-                android.media.MediaScannerConnection.scanFile(context, arrayOf(item.path), null, null)
             }
             withContext(Dispatchers.Main) {
                 if (deletedPaths.any { it in favoritePaths }) {
@@ -1190,7 +1250,15 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
                     pinnedPaths = pinnedPaths - deletedPaths
                     savePinnedPaths(context)
                 }
-                android.widget.Toast.makeText(context, "Deleted $successCount files", android.widget.Toast.LENGTH_SHORT).show()
+                if (virtualCount > 0) {
+                    syncZipEditState()
+                }
+                val msg = if (virtualCount > 0 && successCount == 0) {
+                    "Staged deletion of $virtualCount archive item(s)"
+                } else {
+                    "Deleted ${successCount + virtualCount} item(s)"
+                }
+                android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_SHORT).show()
                 clearSelection()
                 onComplete()
             }
@@ -1222,6 +1290,39 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
     }
 
     fun createFileOrFolder(context: android.content.Context, name: String, isFolder: Boolean, onComplete: () -> Unit) {
+        if (explorerPath.contains("!/")) {
+            viewModelScope.launch(Dispatchers.IO) {
+                try {
+                    val cleanName = ZipArchiveManager.normalizeEntryPath(name)
+                    if (cleanName.isEmpty() || cleanName.contains('/')) {
+                        throw Exception("Invalid name")
+                    }
+                    val basePrefix = if (explorerPath.endsWith("/")) explorerPath else "$explorerPath/"
+                    val targetVirtual = "$basePrefix$cleanName"
+                    if (ZipArchiveManager.entryExists(context, targetVirtual)) {
+                        throw Exception("$cleanName already exists in archive")
+                    }
+                    if (isFolder) {
+                        ZipArchiveManager.stageCreateFolder(explorerPath, cleanName)
+                    } else {
+                        val staged = ZipArchiveManager.createStagedFile(context, cleanName)
+                        staged.writeText("")
+                        ZipArchiveManager.stagePutFile(targetVirtual, staged)
+                    }
+                    withContext(Dispatchers.Main) {
+                        syncZipEditState()
+                        android.widget.Toast.makeText(context, "Staged in archive: $cleanName", android.widget.Toast.LENGTH_SHORT).show()
+                        onComplete()
+                    }
+                } catch (e: Exception) {
+                    withContext(Dispatchers.Main) {
+                        android.widget.Toast.makeText(context, "Error: ${e.localizedMessage}", android.widget.Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+            return
+        }
+
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val file = File(explorerPath, name)
@@ -1264,41 +1365,27 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
     }
 
     fun onFileClicked(fileItem: FileItem, context: android.content.Context, loadFolder: (String) -> Unit) {
-        // Handle Virtual Archive Paths Safely
+        // Handle Virtual & Nested Archive Paths Safely
         if (fileItem.path.contains("!/")) {
             if (fileItem.path.endsWith("/")) {
                 loadFolder(fileItem.path)
             } else {
                 val entryFileName = fileItem.path.substringAfterLast('/')
-                if (isEditableTextFile(entryFileName)) {
-                    android.widget.Toast.makeText(context, "Opening in read-only mode...", android.widget.Toast.LENGTH_SHORT).show()
-                    viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                if (entryFileName.lowercase().endsWith(".zip")) {
+                    loadFolder("${fileItem.path}!/")
+                } else if (isEditableTextFile(entryFileName)) {
+                    isDataLoading = true
+                    viewModelScope.launch(Dispatchers.IO) {
                         try {
-                            val zipPath = fileItem.path.substringBefore("!/")
-                            val internalPath = fileItem.path.substringAfter("!/")
-                            var content = ""
-                            java.util.zip.ZipFile(File(zipPath)).use { zip ->
-                                val entries = zip.entries()
-                                while (entries.hasMoreElements()) {
-                                    val entry = entries.nextElement()
-                                    var entryName = entry.name.replace("\\", "/")
-                                    while (entryName.contains("//")) entryName = entryName.replace("//", "/")
-                                    while (entryName.startsWith("/")) entryName = entryName.substring(1)
-                                    while (entryName.startsWith("./")) entryName = entryName.substring(2)
-                                    
-                                    if (entryName == internalPath) {
-                                        content = zip.getInputStream(entry).bufferedReader().use { it.readText() }
-                                        break
-                                    }
-                                }
+                            val stagedFile = ZipArchiveManager.materializeFileForEdit(context, fileItem.path)
+                                ?: throw Exception("Entry not found in archive")
+                            withContext(Dispatchers.Main) {
+                                isDataLoading = false
+                                openFileForEditing(stagedFile, virtualZipPath = fileItem.path)
                             }
-                            val tempFile = File(context.cacheDir, internalPath.substringAfterLast("/"))
-                            tempFile.writeText(content)
-                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                                openFileForEditing(tempFile)
-                            }
-                        } catch(e: Exception) {
-                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                        } catch (e: Exception) {
+                            withContext(Dispatchers.Main) {
+                                isDataLoading = false
                                 android.widget.Toast.makeText(context, "Cannot read file: ${e.message}", android.widget.Toast.LENGTH_SHORT).show()
                             }
                         }
@@ -1308,31 +1395,15 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
                     android.widget.Toast.makeText(context, "Preparing APK installer...", android.widget.Toast.LENGTH_SHORT).show()
                     viewModelScope.launch(Dispatchers.IO) {
                         try {
-                            val zipPath = fileItem.path.substringBefore("!/")
-                            val internalPath = fileItem.path.substringAfter("!/")
                             val apkCacheDir = File(context.cacheDir, "apk_installs").apply {
                                 if (exists()) listFiles()?.forEach { it.delete() }
                                 mkdirs()
                             }
                             val outApk = File(apkCacheDir, entryFileName)
-                            var found = false
-                            ZipFile(File(zipPath)).use { zip ->
-                                val entries = zip.entries()
-                                while (entries.hasMoreElements()) {
-                                    val entry = entries.nextElement()
-                                    val entryName = normalizeZipEntryName(entry.name)
-                                    if (entryName == internalPath) {
-                                        zip.getInputStream(entry).use { input ->
-                                            outApk.outputStream().use { output -> input.copyTo(output) }
-                                        }
-                                        found = true
-                                        break
-                                    }
-                                }
-                            }
+                            val copied = ZipArchiveManager.copyVirtualFileTo(context, fileItem.path, outApk)
                             withContext(Dispatchers.Main) {
                                 isDataLoading = false
-                                if (found && outApk.exists()) {
+                                if (copied && outApk.exists()) {
                                     installApkFile(context, outApk)
                                 } else {
                                     android.widget.Toast.makeText(context, "APK not found in archive", android.widget.Toast.LENGTH_SHORT).show()
@@ -1508,6 +1579,34 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
         selectedTab = 0
     }
 
+    fun askAiAboutSelectedItems(context: android.content.Context, items: List<FileItem>) {
+        if (items.isEmpty()) return
+        val hasVirtual = items.any { it.path.contains("!/") }
+        if (!hasVirtual) {
+            items.forEach { addStagedFile(File(it.path)) }
+            currentView = "chat"
+            selectedTab = 0
+            return
+        }
+        isDataLoading = true
+        viewModelScope.launch(Dispatchers.IO) {
+            val resolvedFiles = items.mapNotNull { item ->
+                if (item.path.contains("!/")) {
+                    if (item.path.endsWith("/")) null
+                    else ZipArchiveManager.materializeFileForEdit(context, item.path)
+                } else {
+                    File(item.path)
+                }
+            }
+            withContext(Dispatchers.Main) {
+                isDataLoading = false
+                resolvedFiles.forEach { addStagedFile(it) }
+                currentView = "chat"
+                selectedTab = 0
+            }
+        }
+    }
+
     fun prepareExtraction() {
         updateExtractionQueue(selectedFiles.toList())
         updateExtractionMode(true)
@@ -1614,57 +1713,97 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
             }
         }
     }
+    private fun resolveDestinationDirectory(): File {
+        val destPath = if (explorerPath.contains("!/")) {
+            ZipArchiveManager.getRootArchivePath(explorerPath).let { File(it).parent ?: "/storage/emulated/0" }
+        } else {
+            explorerPath
+        }
+        return File(destPath)
+    }
 
-    private fun detectExtractionConflicts(): List<String> {
+    private fun normalizeZipEntryName(raw: String): String {
+        var name = raw.replace("\\", "/")
+        while (name.contains("//")) name = name.replace("//", "/")
+        while (name.startsWith("/")) name = name.substring(1)
+        while (name.startsWith("./")) name = name.substring(2)
+        return name
+    }
+
+    private fun copyFileOrDir(src: File, dst: File, overwrite: Boolean) {
+        if (src.isDirectory) {
+            if (dst.exists() && !dst.isDirectory) {
+                if (overwrite) {
+                    if (!dst.delete()) throw Exception("Cannot overwrite file ${dst.name}")
+                } else {
+                    throw Exception("${dst.name} already exists")
+                }
+            }
+            if (!dst.exists() && !dst.mkdirs()) {
+                throw Exception("Cannot create folder ${dst.name}")
+            }
+            val children = src.listFiles() ?: emptyArray()
+            for (child in children) {
+                copyFileOrDir(child, File(dst, child.name), overwrite)
+            }
+        } else {
+            dst.parentFile?.let { parent ->
+                if (!parent.exists() && !parent.mkdirs()) {
+                    throw Exception("Cannot create folder ${parent.name}")
+                }
+            }
+            if (dst.exists()) {
+                if (!overwrite) return
+                if (dst.isDirectory) {
+                    if (!dst.deleteRecursively()) throw Exception("Cannot overwrite folder ${dst.name}")
+                } else if (!dst.delete()) {
+                    throw Exception("Cannot overwrite ${dst.name}")
+                }
+            }
+            src.inputStream().use { input ->
+                dst.outputStream().use { output ->
+                    input.copyTo(output)
+                }
+            }
+        }
+    }
+
+    private fun detectExtractionConflicts(context: android.content.Context): List<String> {
         val destDir = resolveDestinationDirectory()
         val conflicts = mutableSetOf<String>()
 
         extractionQueue.forEach { item ->
             val isVirtual = item.path.contains("!/")
-            val zipPath = if (isVirtual) item.path.substringBefore("!/") else item.path
-            val internalPath = if (isVirtual) item.path.substringAfter("!/").trimStart('/') else ""
-            val isSingleVirtualFile = isVirtual && !internalPath.endsWith("/") && !item.meta.contains("Folder")
-
-            try {
-                ZipFile(File(zipPath)).use { zip ->
-                    val entries = zip.entries()
-                    while (entries.hasMoreElements()) {
-                        val entry = entries.nextElement()
-                        val entryName = normalizeZipEntryName(entry.name)
-                        if (entryName.isEmpty() || entryName.split("/").any { it == ".." }) continue
-
-                        if (isSingleVirtualFile) {
-                            if (entryName == internalPath) {
-                                val fileName = File(internalPath).name
-                                if (File(destDir, fileName).exists()) {
-                                    conflicts.add(fileName)
-                                }
-                            }
-                        } else if (isVirtual) {
-                            val cleanFolder = internalPath.removeSuffix("/")
-                            if (entryName == cleanFolder || entryName.startsWith("$cleanFolder/")) {
-                                val folderBase = File(cleanFolder).name
-                                val subPath = if (entryName == cleanFolder) "" else entryName.removePrefix("$cleanFolder/")
-                                val relPath = if (subPath.isEmpty()) folderBase else "$folderBase/$subPath"
-                                if (!entry.isDirectory && !entryName.endsWith("/") && File(destDir, relPath).exists()) {
-                                    conflicts.add(File(relPath).name)
-                                }
-                            }
-                        } else {
-                            if (!entry.isDirectory && !entryName.endsWith("/") && File(destDir, entryName).exists()) {
-                                conflicts.add(File(entryName).name)
-                            }
-                        }
+            if (isVirtual) {
+                val (archiveLayer, rawInternal) = ZipArchiveManager.splitVirtualPath(item.path)
+                val norm = ZipArchiveManager.normalizeEntryPath(rawInternal)
+                val entries = ZipArchiveManager.resolveEntries(context, archiveLayer)
+                val target = entries[norm] ?: return@forEach
+                if (!target.isDir) {
+                    val fileName = norm.substringAfterLast('/')
+                    if (File(destDir, fileName).exists()) conflicts.add(fileName)
+                } else {
+                    val folderBase = norm.substringAfterLast('/')
+                    entries.values.filter { !it.isDir && it.path.startsWith("$norm/") }.forEach { entry ->
+                        val relPath = "$folderBase/${entry.path.removePrefix("$norm/")}"
+                        if (File(destDir, relPath).exists()) conflicts.add(File(relPath).name)
                     }
                 }
-            } catch (_: Exception) {}
+            } else {
+                val entries = ZipArchiveManager.resolveEntries(context, item.path)
+                entries.values.filter { !it.isDir }.forEach { entry ->
+                    if (File(destDir, entry.path).exists()) {
+                        conflicts.add(entry.path.substringAfterLast('/'))
+                    }
+                }
+            }
         }
         return conflicts.toList()
     }
 
     fun startExtraction(context: android.content.Context) {
         viewModelScope.launch(Dispatchers.IO) {
-            val conflicts = detectExtractionConflicts()
+            val conflicts = detectExtractionConflicts(context)
             withContext(Dispatchers.Main) {
                 if (conflicts.isNotEmpty()) {
                     extractionConflicts = conflicts
@@ -1680,18 +1819,85 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
         startExtraction(context)
     }
 
-    private fun detectTransferConflicts(): List<String> {
+    private fun resolveVirtualTargetName(
+        context: android.content.Context,
+        destVirtualDir: String,
+        desiredName: String,
+        resolution: ConflictResolution
+    ): String? {
+        val basePrefix = if (destVirtualDir.endsWith("/")) destVirtualDir else "$destVirtualDir/"
+        if (!ZipArchiveManager.entryExists(context, "$basePrefix$desiredName")) {
+            return desiredName
+        }
+        return when (resolution) {
+            ConflictResolution.REPLACE -> desiredName
+            ConflictResolution.SKIP -> null
+            ConflictResolution.KEEP_BOTH -> {
+                val nameNoExt = if (desiredName.contains(".")) desiredName.substringBeforeLast(".") else desiredName
+                val ext = if (desiredName.contains(".")) "." + desiredName.substringAfterLast(".") else ""
+                var counter = 1
+                var candidate = "$nameNoExt($counter)$ext"
+                while (ZipArchiveManager.entryExists(context, "$basePrefix$candidate")) {
+                    counter++
+                    candidate = "$nameNoExt($counter)$ext"
+                }
+                candidate
+            }
+        }
+    }
+
+    private fun detectTransferConflicts(context: android.content.Context): List<String> {
+        val isDestVirtual = explorerPath.contains("!/")
+        if (isDestVirtual) {
+            val conflicts = mutableListOf<String>()
+            val basePrefix = if (explorerPath.endsWith("/")) explorerPath else "$explorerPath/"
+            val (destLayer, rawDestDir) = ZipArchiveManager.splitVirtualPath(explorerPath)
+            val destDirNorm = ZipArchiveManager.normalizeEntryPath(rawDestDir)
+
+            transferQueue.forEach { item ->
+                val itemName = if (item.path.contains("!/")) {
+                    ZipArchiveManager.normalizeEntryPath(ZipArchiveManager.splitVirtualPath(item.path).second)
+                        .substringAfterLast('/')
+                } else {
+                    File(item.path).name
+                }
+                if (itemName.isBlank()) return@forEach
+
+                if (item.path.contains("!/")) {
+                    val (srcLayer, rawSrc) = ZipArchiveManager.splitVirtualPath(item.path)
+                    val srcNorm = ZipArchiveManager.normalizeEntryPath(rawSrc)
+                    val targetNorm = if (destDirNorm.isEmpty()) itemName else "$destDirNorm/$itemName"
+                    if (isMoveOperation && srcLayer == destLayer && srcNorm == targetNorm) {
+                        return@forEach
+                    }
+                }
+
+                if (ZipArchiveManager.entryExists(context, "$basePrefix$itemName")) {
+                    conflicts.add(itemName)
+                }
+            }
+            return conflicts
+        }
+
         val destDir = resolveDestinationDirectory()
         val conflicts = mutableListOf<String>()
 
         transferQueue.forEach { item ->
-            val src = File(item.path)
-            if (!src.exists()) return@forEach
-            val candidate = File(destDir, src.name)
-            if (candidate.exists()) {
-                val isSameMove = isMoveOperation && (src.canonicalPath == candidate.canonicalPath)
-                if (!isSameMove) {
-                    conflicts.add(src.name)
+            if (item.path.contains("!/")) {
+                val (_, rawSrc) = ZipArchiveManager.splitVirtualPath(item.path)
+                val itemName = ZipArchiveManager.normalizeEntryPath(rawSrc).substringAfterLast('/')
+                if (itemName.isNotBlank() && File(destDir, itemName).exists()) {
+                    conflicts.add(itemName)
+                }
+            } else {
+                val src = File(item.path)
+                if (!src.exists()) return@forEach
+                val candidate = File(destDir, src.name)
+                if (candidate.exists()) {
+                    val isSameMove = isMoveOperation && (src.canonicalPath == candidate.canonicalPath)
+                    if (!isSameMove) {
+                        conflicts.add(src.name)
+                    }
                 }
             }
         }
@@ -1700,7 +1906,7 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
 
     fun startTransfer(context: android.content.Context) {
         viewModelScope.launch(Dispatchers.IO) {
-            val conflicts = detectTransferConflicts()
+            val conflicts = detectTransferConflicts(context)
             withContext(Dispatchers.Main) {
                 if (conflicts.isNotEmpty()) {
                     transferConflicts = conflicts
@@ -1716,6 +1922,8 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
         context: android.content.Context,
         resolution: ConflictResolution = ConflictResolution.REPLACE
     ) {
+        val isDestVirtual = explorerPath.contains("!/")
+        val destVirtualDir = explorerPath
         val destDir = resolveDestinationDirectory()
         val items = transferQueue
         val isMove = isMoveOperation
@@ -1737,14 +1945,125 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
             val movedPairs = mutableListOf<Pair<String, String>>()
             var successCount = 0
             var skippedCount = 0
+            var virtualEdited = false
+            var realToZipMoveDowngraded = false
             val errorMessages = mutableListOf<String>()
 
             try {
+                if (isDestVirtual) {
+                    val (destLayer, rawDestDir) = ZipArchiveManager.splitVirtualPath(destVirtualDir)
+                    val destDirNorm = ZipArchiveManager.normalizeEntryPath(rawDestDir)
+
+                    items.forEach { item ->
+                        try {
+                            if (item.path.contains("!/")) {
+                                val (srcLayer, rawSrc) = ZipArchiveManager.splitVirtualPath(item.path)
+                                val srcNorm = ZipArchiveManager.normalizeEntryPath(rawSrc)
+                                val itemName = srcNorm.substringAfterLast('/')
+                                val targetNorm = if (destDirNorm.isEmpty()) itemName else "$destDirNorm/$itemName"
+
+                                if (srcLayer == destLayer) {
+                                    if (targetNorm == srcNorm && (isMove || resolution == ConflictResolution.REPLACE || resolution == ConflictResolution.SKIP)) {
+                                        skippedCount++
+                                        return@forEach
+                                    }
+                                    if (targetNorm.startsWith("$srcNorm/")) {
+                                        errorMessages.add("Cannot ${if (isMove) "move" else "copy"} '$itemName' into itself")
+                                        return@forEach
+                                    }
+                                }
+
+                                val finalName = resolveVirtualTargetName(context, destVirtualDir, itemName, resolution)
+                                if (finalName == null) {
+                                    skippedCount++
+                                    return@forEach
+                                }
+                                if (resolution == ConflictResolution.REPLACE) {
+                                    val prefix = if (destVirtualDir.endsWith("/")) destVirtualDir else "$destVirtualDir/"
+                                    if (ZipArchiveManager.entryExists(context, "$prefix$finalName")) {
+                                        ZipArchiveManager.stageDelete("$prefix$finalName")
+                                    }
+                                }
+                                ZipArchiveManager.stageCopyVirtualToVirtualLayer(
+                                    context = context,
+                                    srcVirtualPath = item.path,
+                                    destVirtualDir = destVirtualDir,
+                                    targetName = finalName,
+                                    isMove = isMove
+                                )
+                                successCount++
+                                virtualEdited = true
+                            } else {
+                                val src = File(item.path)
+                                if (!src.exists()) {
+                                    errorMessages.add("Source not found: ${item.name}")
+                                    return@forEach
+                                }
+                                val finalName = resolveVirtualTargetName(context, destVirtualDir, src.name, resolution)
+                                if (finalName == null) {
+                                    skippedCount++
+                                    return@forEach
+                                }
+                                if (resolution == ConflictResolution.REPLACE) {
+                                    val prefix = if (destVirtualDir.endsWith("/")) destVirtualDir else "$destVirtualDir/"
+                                    if (ZipArchiveManager.entryExists(context, "$prefix$finalName")) {
+                                        ZipArchiveManager.stageDelete("$prefix$finalName")
+                                    }
+                                }
+                                ZipArchiveManager.stageAddRealFileOrDir(context, src, destVirtualDir, finalName)
+                                if (isMove) realToZipMoveDowngraded = true
+                                successCount++
+                                virtualEdited = true
+                            }
+                        } catch (e: Exception) {
+                            errorMessages.add("${item.name}: ${e.message ?: "Failed"}")
+                        }
+                    }
+
+                    withContext(Dispatchers.Main) {
+                        isDataLoading = false
+                        if (virtualEdited) syncZipEditState()
+                        val msg = when {
+                            errorMessages.isNotEmpty() && successCount == 0 -> errorMessages.first()
+                            realToZipMoveDowngraded -> "Staged $successCount item(s) in archive (originals kept on storage until saved)"
+                            successCount == 0 && skippedCount > 0 -> "Skipped $skippedCount item(s)"
+                            else -> "Staged $successCount item(s) in archive"
+                        }
+                        android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_SHORT).show()
+                        refreshCurrentExplorerView(context)
+                    }
+                    return@launch
+                }
+
                 if (!destDir.exists() && !destDir.mkdirs()) {
                     throw Exception("Cannot access destination folder ${destDir.name}")
                 }
 
                 items.forEach { item ->
+                    if (item.path.contains("!/")) {
+                        try {
+                            val (written, skipped) = ZipArchiveManager.copyVirtualEntryTreeToRealDir(
+                                context = context,
+                                virtualPath = item.path,
+                                destDir = destDir
+                            ) { relPath ->
+                                resolveDestinationFile(destDir, relPath, resolution)
+                            }
+                            if (written.isNotEmpty()) {
+                                affectedPaths.addAll(written)
+                                successCount += written.size
+                                if (isMove) {
+                                    ZipArchiveManager.stageDelete(item.path)
+                                    virtualEdited = true
+                                }
+                            }
+                            skippedCount += skipped
+                        } catch (e: Exception) {
+                            errorMessages.add("${item.name}: ${e.message ?: "Failed"}")
+                        }
+                        return@forEach
+                    }
+
                     val src = File(item.path)
                     if (!src.exists()) {
                         errorMessages.add("Source not found: ${item.name}")
@@ -1809,6 +2128,7 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
                 }
 
                 withContext(Dispatchers.Main) {
+                    if (virtualEdited) syncZipEditState()
                     if (movedPairs.isNotEmpty()) {
                         var favChanged = false
                         var pinChanged = false
@@ -1883,79 +2203,47 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
 
                 items.forEach { item ->
                     val isVirtual = item.path.contains("!/")
-                    val zipPath = if (isVirtual) item.path.substringBefore("!/") else item.path
-                    val internalPath = if (isVirtual) item.path.substringAfter("!/").trimStart('/') else ""
-                    val isSingleVirtualFile = isVirtual && !internalPath.endsWith("/") && !item.meta.contains("Folder")
-
-                    val zipFile = File(zipPath)
-                    if (!zipFile.exists()) {
-                        errorMessages.add("Archive not found: ${zipFile.name}")
-                        return@forEach
-                    }
-
-                    try {
-                        ZipFile(zipFile).use { zip ->
-                            val entries = zip.entries()
-                            while (entries.hasMoreElements()) {
-                                val entry = entries.nextElement()
-                                val entryName = normalizeZipEntryName(entry.name)
-                                if (entryName.isEmpty() || entryName.split("/").any { it == ".." }) continue
-
-                                if (isSingleVirtualFile) {
-                                    if (entryName == internalPath) {
-                                        val fileName = File(internalPath).name
-                                        val outFile = resolveDestinationFile(destDir, fileName, resolution)
-                                        if (outFile == null) {
-                                            skippedCount++
-                                        } else if (outFile.canonicalPath.startsWith("$destCanon${File.separator}")) {
-                                            outFile.parentFile?.mkdirs()
-                                            zip.getInputStream(entry).use { input ->
-                                                outFile.outputStream().use { output -> input.copyTo(output) }
-                                            }
-                                            extractedPaths.add(outFile.absolutePath)
-                                        }
-                                    }
-                                } else if (isVirtual) {
-                                    val cleanFolder = internalPath.removeSuffix("/")
-                                    if (entryName == cleanFolder || entryName.startsWith("$cleanFolder/")) {
-                                        val folderBase = File(cleanFolder).name
-                                        val subPath = if (entryName == cleanFolder) "" else entryName.removePrefix("$cleanFolder/")
-                                        val relPath = if (subPath.isEmpty()) folderBase else "$folderBase/$subPath"
-                                        if (entry.isDirectory || entryName.endsWith("/")) {
-                                            if (File(destDir, relPath).mkdirs()) createdDirs++
-                                        } else {
-                                            val outFile = resolveDestinationFile(destDir, relPath, resolution)
-                                            if (outFile == null) {
-                                                skippedCount++
-                                            } else if (outFile.canonicalPath.startsWith("$destCanon${File.separator}")) {
-                                                outFile.parentFile?.mkdirs()
-                                                zip.getInputStream(entry).use { input ->
-                                                    outFile.outputStream().use { output -> input.copyTo(output) }
-                                                }
-                                                extractedPaths.add(outFile.absolutePath)
-                                            }
-                                        }
-                                    }
+                    if (isVirtual) {
+                        try {
+                            val (written, skipped) = ZipArchiveManager.copyVirtualEntryTreeToRealDir(
+                                context = context,
+                                virtualPath = item.path,
+                                destDir = destDir
+                            ) { relPath ->
+                                val candidate = resolveDestinationFile(destDir, relPath, resolution)
+                                if (candidate != null && !candidate.canonicalPath.startsWith("$destCanon${File.separator}")) null
+                                else candidate
+                            }
+                            extractedPaths.addAll(written)
+                            skippedCount += skipped
+                        } catch (e: Exception) {
+                            errorMessages.add("${item.name}: ${e.message ?: "Extract failed"}")
+                        }
+                    } else {
+                        val zipFile = File(item.path)
+                        if (!zipFile.exists()) {
+                            errorMessages.add("Archive not found: ${zipFile.name}")
+                            return@forEach
+                        }
+                        try {
+                            val entries = ZipArchiveManager.resolveEntries(context, zipFile.absolutePath)
+                            entries.values.forEach { entry ->
+                                if (entry.isDir) {
+                                    if (File(destDir, entry.path).mkdirs()) createdDirs++
                                 } else {
-                                    if (entry.isDirectory || entryName.endsWith("/")) {
-                                        if (File(destDir, entryName).mkdirs()) createdDirs++
-                                    } else {
-                                        val outFile = resolveDestinationFile(destDir, entryName, resolution)
-                                        if (outFile == null) {
-                                            skippedCount++
-                                        } else if (outFile.canonicalPath.startsWith("$destCanon${File.separator}")) {
-                                            outFile.parentFile?.mkdirs()
-                                            zip.getInputStream(entry).use { input ->
-                                                outFile.outputStream().use { output -> input.copyTo(output) }
-                                            }
+                                    val outFile = resolveDestinationFile(destDir, entry.path, resolution)
+                                    if (outFile == null) {
+                                        skippedCount++
+                                    } else if (outFile.canonicalPath.startsWith("$destCanon${File.separator}")) {
+                                        if (ZipArchiveManager.copyVirtualFileTo(context, "${zipFile.absolutePath}!/${entry.path}", outFile)) {
                                             extractedPaths.add(outFile.absolutePath)
                                         }
                                     }
                                 }
                             }
+                        } catch (e: Exception) {
+                            errorMessages.add("${zipFile.name}: ${e.message ?: "Invalid archive"}")
                         }
-                    } catch (e: Exception) {
-                        errorMessages.add("${zipFile.name}: ${e.message ?: "Invalid archive"}")
                     }
                 }
 
@@ -1990,6 +2278,74 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
                 withContext(Dispatchers.Main) {
                     isDataLoading = false
                     android.widget.Toast.makeText(context, "Error: ${e.message}", android.widget.Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    fun suggestRepackedZipName(rootArchivePath: String): String {
+        val original = File(rootArchivePath)
+        val parentDir = original.parentFile ?: File("/storage/emulated/0")
+        val baseNoExt = original.name.removeSuffix(".zip").removeSuffix(".ZIP").ifBlank { "Archive" }
+        var candidate = "${baseNoExt}_edited.zip"
+        var counter = 1
+        while (File(parentDir, candidate).exists()) {
+            candidate = "${baseNoExt}_edited($counter).zip"
+            counter++
+        }
+        return candidate
+    }
+
+    fun discardZipChanges(context: android.content.Context) {
+        val rootPath = modifiedZipRootPath ?: return
+        ZipArchiveManager.discardRootChanges(context, rootPath)
+        ZipArchiveManager.clearAllCaches(context)
+        syncZipEditState()
+        android.widget.Toast.makeText(context, "Discarded archive edits", android.widget.Toast.LENGTH_SHORT).show()
+        refreshCurrentExplorerView(context)
+    }
+
+    fun saveRepackedZip(context: android.content.Context, rawFileName: String) {
+        val rootPath = modifiedZipRootPath ?: return
+        showSaveZipDialog = false
+        val origFile = File(rootPath)
+        val parentDir = origFile.parentFile ?: File("/storage/emulated/0")
+        val trimmed = rawFileName.trim().ifBlank { suggestRepackedZipName(rootPath) }
+        val finalName = if (trimmed.lowercase().endsWith(".zip")) trimmed else "$trimmed.zip"
+        val outZip = File(parentDir, finalName)
+
+        isDataLoading = true
+        android.widget.Toast.makeText(context, "Repacking ${finalName}...", android.widget.Toast.LENGTH_SHORT).show()
+
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val count = ZipArchiveManager.repackArchive(context, rootPath, outZip)
+                android.media.MediaScannerConnection.scanFile(
+                    context,
+                    arrayOf(outZip.absolutePath),
+                    null,
+                    null
+                )
+                withContext(Dispatchers.Main) {
+                    isDataLoading = false
+                    syncZipEditState()
+                    highlightedPath = outZip.absolutePath
+                    if (explorerPath.startsWith("$rootPath!/")) {
+                        explorerPath = "${outZip.absolutePath}!/"
+                        loadExplorerFolder(explorerPath, context)
+                    } else {
+                        refreshCurrentExplorerView(context)
+                    }
+                    android.widget.Toast.makeText(
+                        context,
+                        "Saved ${outZip.name} ($count file(s))",
+                        android.widget.Toast.LENGTH_SHORT
+                    ).show()
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    isDataLoading = false
+                    android.widget.Toast.makeText(context, "Repack failed: ${e.message}", android.widget.Toast.LENGTH_LONG).show()
                 }
             }
         }
@@ -2466,7 +2822,7 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
             }
         }
     }
-    fun openFileForEditing(file: File) {
+    fun openFileForEditing(file: File, virtualZipPath: String? = null) {
         isDataLoading = true
         viewModelScope.launch(Dispatchers.IO) {
             try {
@@ -2480,7 +2836,12 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
 
                 withContext(Dispatchers.Main) {
                     editingFile = file
-                    savedStateHandle["editingFilePath"] = file.absolutePath
+                    editingVirtualPath = virtualZipPath
+                    if (virtualZipPath == null) {
+                        savedStateHandle["editingFilePath"] = file.absolutePath
+                    } else {
+                        savedStateHandle.remove<String>("editingFilePath")
+                    }
                     editorText = content
                     editorLines = safeLines
                     hasUnsavedChanges = false
@@ -2500,6 +2861,7 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
 
     fun closeEditor() {
         editingFile = null
+        editingVirtualPath = null
         savedStateHandle.remove<String>("editingFilePath")
         recoveryFile?.delete()
         editorText = ""
@@ -2508,10 +2870,14 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
     }
 
     fun saveCurrentFile(textToSave: String) {
+        val virtualTarget = editingVirtualPath
         editingFile?.let { file ->
             viewModelScope.launch(Dispatchers.IO) {
                 try {
                     file.writeText(textToSave)
+                    if (virtualTarget != null) {
+                        ZipArchiveManager.stagePutFile(virtualTarget, file)
+                    }
                     val rawLines = textToSave.lines()
                     val safeLines = if (rawLines.any { it.length > 2000 }) {
                         rawLines.flatMap { line ->
@@ -2524,6 +2890,17 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
                         editorLines = safeLines
                         hasUnsavedChanges = false
                         isEditLocked = true
+                        if (virtualTarget != null) {
+                            syncZipEditState()
+                            appContext?.let { ctx ->
+                                android.widget.Toast.makeText(
+                                    ctx,
+                                    "Staged in archive — tap 'Save Zip' to repack",
+                                    android.widget.Toast.LENGTH_SHORT
+                                ).show()
+                                refreshCurrentExplorerView(ctx)
+                            }
+                        }
                     }
                 } catch (e: Exception) { }
             }
