@@ -11,6 +11,8 @@ import android.view.Gravity
 import android.webkit.WebChromeClient
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.view.ViewGroup
+import android.webkit.WebSettings
 import android.widget.EditText
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -88,6 +90,7 @@ fun TextEditorScreen(viewModel: ConduitViewModel, onBack: () -> Unit) {
     val isPythonFile = fileExt == "py"
 
     var isPreviewMode by remember(viewModel.editingFile?.absolutePath) { mutableStateOf(false) }
+    var previewReloadTick by remember { mutableIntStateOf(0) }
     var showOverflowMenu by remember { mutableStateOf(false) }
     var showOutputSheet by remember { mutableStateOf(false) }
     var showExitConfirm by remember { mutableStateOf(false) }
@@ -113,12 +116,13 @@ fun TextEditorScreen(viewModel: ConduitViewModel, onBack: () -> Unit) {
 
     var isUpdatingSpans by remember { mutableStateOf(false) }
     var isApplyingHistory by remember { mutableStateOf(false) }
+    var currentChunkDirty by remember { mutableStateOf(false) }
     val undoStack = remember(viewModel.editingFile?.absolutePath) { mutableStateListOf<Pair<String, Int>>() }
     val redoStack = remember(viewModel.editingFile?.absolutePath) { mutableStateListOf<Pair<String, Int>>() }
     val scrollbarAlpha by animateFloatAsState(if (isScrolling) 1f else 0.35f, label = "")
 
     LaunchedEffect(liveEditText, hasChanges, viewModel.isEditLocked) {
-        if (hasChanges && !viewModel.isEditLocked && viewModel.editingVirtualPath == null) {
+        if (hasChanges && !viewModel.isEditLocked && !viewModel.isChunkedEditMode && viewModel.editingVirtualPath == null) {
             kotlinx.coroutines.delay(600)
             viewModel.persistRecoveryDraft(liveEditText)
         }
@@ -257,6 +261,8 @@ fun TextEditorScreen(viewModel: ConduitViewModel, onBack: () -> Unit) {
                     val modeLabel = when {
                         isPreviewMode -> "HTML Preview"
                         viewModel.isLargeFileReadOnly -> "Large File Preview (${viewModel.largeFileTotalSizeLabel})"
+                        !viewModel.isEditLocked && viewModel.isChunkedEditMode ->
+                            "Lines ${viewModel.editChunkStartLine + 1}-${viewModel.editChunkEndLine}${if (hasChanges) " • Unsaved" else ""}"
                         viewModel.isEditLocked -> "Read Only"
                         hasChanges -> "Editing • Unsaved"
                         else -> "Editing"
@@ -286,6 +292,15 @@ fun TextEditorScreen(viewModel: ConduitViewModel, onBack: () -> Unit) {
             },
             actions = {
                 if (isHtmlFile) {
+                    if (isPreviewMode) {
+                        IconButton(onClick = { previewReloadTick++ }) {
+                            Icon(
+                                imageVector = Icons.Default.Refresh,
+                                contentDescription = "Reload Preview",
+                                tint = Color(0xFF00E5FF)
+                            )
+                        }
+                    }
                     IconButton(onClick = {
                         if (!isPreviewMode && !viewModel.isEditLocked) {
                             editTextRef?.text?.toString()?.let { liveEditText = it }
@@ -340,7 +355,8 @@ fun TextEditorScreen(viewModel: ConduitViewModel, onBack: () -> Unit) {
                             onClick = {
                                 val currentText = editTextRef?.text?.toString() ?: liveEditText
                                 liveEditText = currentText
-                                viewModel.saveCurrentFile(currentText)
+                                currentChunkDirty = false
+                                viewModel.saveActiveEditorContent(currentText)
                                 Toast.makeText(context, "File Saved", Toast.LENGTH_SHORT).show()
                             },
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
@@ -356,12 +372,25 @@ fun TextEditorScreen(viewModel: ConduitViewModel, onBack: () -> Unit) {
                     if (!viewModel.isLargeFileReadOnly) {
                         IconButton(onClick = {
                             if (viewModel.isEditLocked) {
-                                liveEditText = viewModel.editorText
+                                undoStack.clear()
+                                redoStack.clear()
+                                currentChunkDirty = false
+                                if (viewModel.isChunkedEditMode) {
+                                    val targetLine = if (showSearchBar && readMatches.isNotEmpty()) {
+                                        readMatches[currentMatchIndex.coerceIn(0, readMatches.lastIndex)].lineIndex
+                                    } else {
+                                        readListState.firstVisibleItemIndex
+                                    }
+                                    liveEditText = viewModel.loadEditChunk(targetLine)
+                                } else {
+                                    liveEditText = viewModel.editorText
+                                }
                                 viewModel.isEditLocked = false
                             } else {
                                 val currentText = editTextRef?.text?.toString() ?: liveEditText
                                 liveEditText = currentText
-                                viewModel.saveCurrentFile(currentText)
+                                currentChunkDirty = false
+                                viewModel.saveActiveEditorContent(currentText)
                             }
                         }) {
                             Icon(
@@ -508,32 +537,108 @@ fun TextEditorScreen(viewModel: ConduitViewModel, onBack: () -> Unit) {
             }
         }
 
+        if (!isPreviewMode && !viewModel.isEditLocked && viewModel.isChunkedEditMode) {
+            val totalLines = viewModel.fullEditableLines.size
+            val canPrev = viewModel.editChunkStartLine > 0
+            val canNext = viewModel.editChunkEndLine < totalLines
+            fun applyChunkSwitch(deltaPages: Int) {
+                val et = editTextRef ?: return
+                val currentText = et.text?.toString() ?: liveEditText
+                val nextChunk = viewModel.switchEditChunk(currentText, deltaPages, currentChunkDirty)
+                isApplyingHistory = true
+                et.setText(nextChunk)
+                et.setSelection(0)
+                et.scrollTo(0, 0)
+                liveEditText = nextChunk
+                currentChunkDirty = false
+                undoStack.clear()
+                redoStack.clear()
+                isApplyingHistory = false
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xFF161B22))
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TextButton(
+                    onClick = { applyChunkSwitch(-1) },
+                    enabled = canPrev,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                ) {
+                    Icon(Icons.Default.ChevronLeft, null, modifier = Modifier.size(16.dp))
+                    Text("Prev", fontSize = 12.sp)
+                }
+                Text(
+                    text = "Slice: ${viewModel.editChunkStartLine + 1}–${viewModel.editChunkEndLine} of $totalLines",
+                    color = Color(0xFF00E5FF),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                TextButton(
+                    onClick = { applyChunkSwitch(1) },
+                    enabled = canNext,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                ) {
+                    Text("Next", fontSize = 12.sp)
+                    Icon(Icons.Default.ChevronRight, null, modifier = Modifier.size(16.dp))
+                }
+            }
+        }
         // Content Area: HTML Preview / Read-Only / Edit Mode
         Box(modifier = Modifier.weight(1f).fillMaxWidth().background(Color(0xFF1E1E1E))) {
             if (isPreviewMode && isHtmlFile) {
-                val htmlContent = if (!viewModel.isEditLocked) liveEditText else viewModel.editorText
-                val baseUrl = remember(viewModel.editingFile?.parentFile?.absolutePath) {
-                    viewModel.editingFile?.parentFile?.let { "file://${it.absolutePath}/" }
+                val htmlContent = remember(isPreviewMode, hasChanges, previewReloadTick) {
+                    viewModel.getPreviewHtmlContent(liveEditText)
                 }
-                var lastLoadedHtml by remember { mutableStateOf<String?>(null) }
+                var lastLoadedKey by remember { mutableStateOf<String?>(null) }
 
                 AndroidView(
                     modifier = Modifier.fillMaxSize().background(Color.White),
                     factory = { ctx ->
                         WebView(ctx).apply {
+                            layoutParams = ViewGroup.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT
+                            )
+                            setBackgroundColor(android.graphics.Color.WHITE)
                             settings.javaScriptEnabled = true
                             settings.domStorageEnabled = true
+                            settings.databaseEnabled = true
                             settings.allowFileAccess = true
+                            @Suppress("DEPRECATION")
+                            settings.allowFileAccessFromFileURLs = true
+                            @Suppress("DEPRECATION")
+                            settings.allowUniversalAccessFromFileURLs = true
+                            settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                            settings.useWideViewPort = true
+                            settings.loadWithOverviewMode = true
                             settings.builtInZoomControls = true
                             settings.displayZoomControls = false
+                            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                                settings.isAlgorithmicDarkeningAllowed = false
+                            } else if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                                @Suppress("DEPRECATION")
+                                settings.forceDark = WebSettings.FORCE_DARK_OFF
+                            }
                             webViewClient = WebViewClient()
                             webChromeClient = WebChromeClient()
                         }
                     },
                     update = { webView ->
-                        if (lastLoadedHtml != htmlContent) {
-                            lastLoadedHtml = htmlContent
-                            webView.loadDataWithBaseURL(baseUrl, htmlContent, "text/html", "UTF-8", null)
+                        val loadKey = "${viewModel.editingFile?.absolutePath}|$hasChanges|$previewReloadTick|${htmlContent.length}"
+                        if (lastLoadedKey != loadKey) {
+                            lastLoadedKey = loadKey
+                            val realFile = viewModel.editingFile
+                            if (!hasChanges && realFile != null && realFile.exists()) {
+                                webView.loadUrl("file://${realFile.absolutePath}")
+                            } else {
+                                val tempPreview = java.io.File(context.cacheDir, "_nexus_live_preview.html")
+                                tempPreview.writeText(htmlContent)
+                                webView.loadUrl("file://${tempPreview.absolutePath}")
+                            }
                         }
                     },
                     onRelease = { webView ->
@@ -679,9 +784,17 @@ fun TextEditorScreen(viewModel: ConduitViewModel, onBack: () -> Unit) {
                 // === ENGINE 2: NATIVE FLING-SCROLLER EDIT TEXT WITH LINE NUMBERS ===
                 AndroidView(
                     modifier = Modifier.fillMaxSize().padding(end = 12.dp),
+                    update = { et ->
+                        val desiredOffset = if (viewModel.isChunkedEditMode) viewModel.editChunkStartLine else 0
+                        if (et.lineNumberOffset != desiredOffset) {
+                            et.lineNumberOffset = desiredOffset
+                            et.invalidate()
+                        }
+                    },
                     factory = { ctx ->
                         LineNumberEditText(ctx).apply {
                             editTextRef = this
+                            lineNumberOffset = if (viewModel.isChunkedEditMode) viewModel.editChunkStartLine else 0
                             inputType = InputType.TYPE_CLASS_TEXT or
                                 InputType.TYPE_TEXT_FLAG_MULTI_LINE or
                                 InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
@@ -748,6 +861,7 @@ fun TextEditorScreen(viewModel: ConduitViewModel, onBack: () -> Unit) {
                                             if (undoStack.size > 40) undoStack.removeAt(0)
                                             redoStack.clear()
                                             liveEditText = newStr
+                                            currentChunkDirty = true
                                             viewModel.hasUnsavedChanges = true
                                         }
                                     }
@@ -844,7 +958,9 @@ fun TextEditorScreen(viewModel: ConduitViewModel, onBack: () -> Unit) {
                                 et.setSelection(prevCursor.coerceIn(0, prevText.length))
                             }
                             liveEditText = prevText
-                            viewModel.hasUnsavedChanges = prevText != viewModel.editorText
+                            if (!viewModel.isChunkedEditMode) {
+                                viewModel.hasUnsavedChanges = prevText != viewModel.editorText
+                            }
                             isApplyingHistory = false
                         }
                     }
@@ -860,7 +976,9 @@ fun TextEditorScreen(viewModel: ConduitViewModel, onBack: () -> Unit) {
                                 et.setSelection(nextCursor.coerceIn(0, nextText.length))
                             }
                             liveEditText = nextText
-                            viewModel.hasUnsavedChanges = nextText != viewModel.editorText
+                            if (!viewModel.isChunkedEditMode) {
+                                viewModel.hasUnsavedChanges = nextText != viewModel.editorText
+                            }
                             isApplyingHistory = false
                         }
                     }
@@ -914,7 +1032,7 @@ fun TextEditorScreen(viewModel: ConduitViewModel, onBack: () -> Unit) {
                             onClick = {
                                 val currentText = editTextRef?.text?.toString() ?: liveEditText
                                 showExitConfirm = false
-                                viewModel.saveCurrentFile(currentText, closeAfter = true)
+                                viewModel.saveActiveEditorContent(currentText, closeAfter = true)
                             },
                             colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF4CAF50))
                         ) {
@@ -960,6 +1078,7 @@ private fun EditorKeyChip(
 }
 
 private class LineNumberEditText(context: Context) : EditText(context) {
+    var lineNumberOffset: Int = 0
     private val gutterBgPaint = android.graphics.Paint().apply {
         color = 0xFF161B22.toInt()
         style = android.graphics.Paint.Style.FILL
@@ -977,7 +1096,7 @@ private class LineNumberEditText(context: Context) : EditText(context) {
     private var gutterWidthPx = 0
 
     private fun syncGutter() {
-        val digits = maxOf(2, lineCount.toString().length)
+        val digits = maxOf(2, (lineNumberOffset + lineCount).toString().length)
         if (digits != lastDigits) {
             lastDigits = digits
             val density = resources.displayMetrics.density
@@ -1001,7 +1120,7 @@ private class LineNumberEditText(context: Context) : EditText(context) {
             val firstLine = l.getLineForVertical(scrollY.coerceAtLeast(0))
             val lastLine = l.getLineForVertical((scrollY + height).coerceAtLeast(0))
             val firstStart = l.getLineStart(firstLine).coerceIn(0, txt.length)
-            var logicalLine = 1
+            var logicalLine = 1 + lineNumberOffset
             for (idx in 0 until firstStart) {
                 if (txt[idx] == '\n') logicalLine++
             }
