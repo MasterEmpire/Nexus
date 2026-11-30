@@ -24,6 +24,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -110,7 +112,17 @@ fun TextEditorScreen(viewModel: ConduitViewModel, onBack: () -> Unit) {
     }
 
     var isUpdatingSpans by remember { mutableStateOf(false) }
+    var isApplyingHistory by remember { mutableStateOf(false) }
+    val undoStack = remember(viewModel.editingFile?.absolutePath) { mutableStateListOf<Pair<String, Int>>() }
+    val redoStack = remember(viewModel.editingFile?.absolutePath) { mutableStateListOf<Pair<String, Int>>() }
     val scrollbarAlpha by animateFloatAsState(if (isScrolling) 1f else 0.35f, label = "")
+
+    LaunchedEffect(liveEditText, hasChanges, viewModel.isEditLocked) {
+        if (hasChanges && !viewModel.isEditLocked && viewModel.editingVirtualPath == null) {
+            kotlinx.coroutines.delay(600)
+            viewModel.persistRecoveryDraft(liveEditText)
+        }
+    }
 
     val readListState = rememberLazyListState()
 
@@ -231,7 +243,7 @@ fun TextEditorScreen(viewModel: ConduitViewModel, onBack: () -> Unit) {
         }
     }
 
-    Column(modifier = Modifier.fillMaxSize().background(Color.Black)) {
+    Column(modifier = Modifier.fillMaxSize().background(Color.Black).imePadding()) {
         TopAppBar(
             title = {
                 Column {
@@ -244,12 +256,14 @@ fun TextEditorScreen(viewModel: ConduitViewModel, onBack: () -> Unit) {
                     )
                     val modeLabel = when {
                         isPreviewMode -> "HTML Preview"
+                        viewModel.isLargeFileReadOnly -> "Large File Preview (${viewModel.largeFileTotalSizeLabel})"
                         viewModel.isEditLocked -> "Read Only"
                         hasChanges -> "Editing • Unsaved"
                         else -> "Editing"
                     }
                     val modeColor = when {
                         isPreviewMode -> Color(0xFF69F0AE)
+                        viewModel.isLargeFileReadOnly -> Color(0xFFFF9800)
                         viewModel.isEditLocked -> Color(0xFF00E5FF)
                         else -> Color(0xFFFFD740)
                     }
@@ -339,21 +353,23 @@ fun TextEditorScreen(viewModel: ConduitViewModel, onBack: () -> Unit) {
                         }
                     }
 
-                    IconButton(onClick = {
-                        if (viewModel.isEditLocked) {
-                            liveEditText = viewModel.editorText
-                            viewModel.isEditLocked = false
-                        } else {
-                            val currentText = editTextRef?.text?.toString() ?: liveEditText
-                            liveEditText = currentText
-                            viewModel.saveCurrentFile(currentText)
+                    if (!viewModel.isLargeFileReadOnly) {
+                        IconButton(onClick = {
+                            if (viewModel.isEditLocked) {
+                                liveEditText = viewModel.editorText
+                                viewModel.isEditLocked = false
+                            } else {
+                                val currentText = editTextRef?.text?.toString() ?: liveEditText
+                                liveEditText = currentText
+                                viewModel.saveCurrentFile(currentText)
+                            }
+                        }) {
+                            Icon(
+                                if (viewModel.isEditLocked) Icons.Default.Edit else Icons.Default.Lock,
+                                contentDescription = if (viewModel.isEditLocked) "Edit" else "Lock",
+                                tint = if (viewModel.isEditLocked) Color.Gray else MaterialTheme.colorScheme.primary
+                            )
                         }
-                    }) {
-                        Icon(
-                            if (viewModel.isEditLocked) Icons.Default.Edit else Icons.Default.Lock,
-                            contentDescription = if (viewModel.isEditLocked) "Edit" else "Lock",
-                            tint = if (viewModel.isEditLocked) Color.Gray else MaterialTheme.colorScheme.primary
-                        )
                     }
                 }
 
@@ -493,7 +509,7 @@ fun TextEditorScreen(viewModel: ConduitViewModel, onBack: () -> Unit) {
         }
 
         // Content Area: HTML Preview / Read-Only / Edit Mode
-        Box(modifier = Modifier.fillMaxSize().background(Color(0xFF1E1E1E))) {
+        Box(modifier = Modifier.weight(1f).fillMaxWidth().background(Color(0xFF1E1E1E))) {
             if (isPreviewMode && isHtmlFile) {
                 val htmlContent = if (!viewModel.isEditLocked) liveEditText else viewModel.editorText
                 val baseUrl = remember(viewModel.editingFile?.parentFile?.absolutePath) {
@@ -660,11 +676,11 @@ fun TextEditorScreen(viewModel: ConduitViewModel, onBack: () -> Unit) {
                     }
                 }
             } else {
-                // === ENGINE 2: NATIVE FLING-SCROLLER EDIT TEXT ===
+                // === ENGINE 2: NATIVE FLING-SCROLLER EDIT TEXT WITH LINE NUMBERS ===
                 AndroidView(
-                    modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp),
+                    modifier = Modifier.fillMaxSize().padding(end = 12.dp),
                     factory = { ctx ->
-                        EditText(ctx).apply {
+                        LineNumberEditText(ctx).apply {
                             editTextRef = this
                             inputType = InputType.TYPE_CLASS_TEXT or
                                 InputType.TYPE_TEXT_FLAG_MULTI_LINE or
@@ -725,9 +741,15 @@ fun TextEditorScreen(viewModel: ConduitViewModel, onBack: () -> Unit) {
                                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
                                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
                                 override fun afterTextChanged(s: android.text.Editable?) {
-                                    if (!isInitializing && !isUpdatingSpans) {
-                                        liveEditText = s?.toString() ?: ""
-                                        viewModel.hasUnsavedChanges = true
+                                    if (!isInitializing && !isUpdatingSpans && !isApplyingHistory) {
+                                        val newStr = s?.toString() ?: ""
+                                        if (newStr != liveEditText) {
+                                            undoStack.add(liveEditText to (editTextRef?.selectionStart ?: liveEditText.length))
+                                            if (undoStack.size > 40) undoStack.removeAt(0)
+                                            redoStack.clear()
+                                            liveEditText = newStr
+                                            viewModel.hasUnsavedChanges = true
+                                        }
                                     }
                                 }
                             })
@@ -791,6 +813,70 @@ fun TextEditorScreen(viewModel: ConduitViewModel, onBack: () -> Unit) {
                 }
             }
         }
+        if (!isPreviewMode && !viewModel.isEditLocked) {
+            fun insertSnippet(snippet: String, cursorOffsetFromEnd: Int = 0) {
+                val et = editTextRef ?: return
+                val start = et.selectionStart.coerceAtLeast(0)
+                val end = et.selectionEnd.coerceAtLeast(0)
+                val minIdx = minOf(start, end)
+                val maxIdx = maxOf(start, end)
+                et.text.replace(minIdx, maxIdx, snippet)
+                val newPos = (minIdx + snippet.length + cursorOffsetFromEnd).coerceIn(0, et.text.length)
+                et.setSelection(newPos)
+            }
+
+            LazyRow(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xFF161B22))
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                item {
+                    EditorKeyChip("Undo", enabled = undoStack.isNotEmpty()) {
+                        if (undoStack.isNotEmpty()) {
+                            val (prevText, prevCursor) = undoStack.removeAt(undoStack.lastIndex)
+                            redoStack.add(liveEditText to (editTextRef?.selectionStart ?: liveEditText.length))
+                            isApplyingHistory = true
+                            editTextRef?.let { et ->
+                                et.setText(prevText)
+                                et.setSelection(prevCursor.coerceIn(0, prevText.length))
+                            }
+                            liveEditText = prevText
+                            viewModel.hasUnsavedChanges = prevText != viewModel.editorText
+                            isApplyingHistory = false
+                        }
+                    }
+                }
+                item {
+                    EditorKeyChip("Redo", enabled = redoStack.isNotEmpty()) {
+                        if (redoStack.isNotEmpty()) {
+                            val (nextText, nextCursor) = redoStack.removeAt(redoStack.lastIndex)
+                            undoStack.add(liveEditText to (editTextRef?.selectionStart ?: liveEditText.length))
+                            isApplyingHistory = true
+                            editTextRef?.let { et ->
+                                et.setText(nextText)
+                                et.setSelection(nextCursor.coerceIn(0, nextText.length))
+                            }
+                            liveEditText = nextText
+                            viewModel.hasUnsavedChanges = nextText != viewModel.editorText
+                            isApplyingHistory = false
+                        }
+                    }
+                }
+                item { EditorKeyChip("⇥ Tab") { insertSnippet("    ") } }
+                item { EditorKeyChip("()") { insertSnippet("()", -1) } }
+                item { EditorKeyChip("[]") { insertSnippet("[]", -1) } }
+                item { EditorKeyChip("{}") { insertSnippet("{}", -1) } }
+                item { EditorKeyChip("\"\"") { insertSnippet("\"\"", -1) } }
+                item { EditorKeyChip("''") { insertSnippet("''", -1) } }
+                item { EditorKeyChip("#") { insertSnippet("# ") } }
+                item { EditorKeyChip("=") { insertSnippet(" = ") } }
+                item { EditorKeyChip(";") { insertSnippet(";") } }
+                item { EditorKeyChip("_") { insertSnippet("_") } }
+            }
+        }
 
         if (showOutputSheet) {
             ModalBottomSheet(onDismissRequest = { showOutputSheet = false }) {
@@ -818,10 +904,22 @@ fun TextEditorScreen(viewModel: ConduitViewModel, onBack: () -> Unit) {
             AlertDialog(
                 onDismissRequest = { showExitConfirm = false },
                 title = { Text("Unsaved Changes") },
-                text = { Text("You've got unsaved work. You want to dump it and leave, or stay and finish?") },
+                text = { Text("Save your edits before leaving?") },
                 confirmButton = {
-                    TextButton(onClick = { showExitConfirm = false; onBack() }) {
-                        Text("Discard", color = Color.Red)
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        TextButton(onClick = { showExitConfirm = false; onBack() }) {
+                            Text("Discard", color = Color(0xFFFF5252))
+                        }
+                        Button(
+                            onClick = {
+                                val currentText = editTextRef?.text?.toString() ?: liveEditText
+                                showExitConfirm = false
+                                viewModel.saveCurrentFile(currentText, closeAfter = true)
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF4CAF50))
+                        ) {
+                            Text("Save & Exit", color = Color.White, fontWeight = FontWeight.Bold)
+                        }
                     }
                 },
                 dismissButton = {
@@ -831,5 +929,94 @@ fun TextEditorScreen(viewModel: ConduitViewModel, onBack: () -> Unit) {
                 }
             )
         }
+    }
+}
+
+@Composable
+private fun EditorKeyChip(
+    label: String,
+    enabled: Boolean = true,
+    onClick: () -> Unit
+) {
+    Surface(
+        onClick = onClick,
+        enabled = enabled,
+        shape = RoundedCornerShape(6.dp),
+        color = if (enabled) Color(0xFF1F242D) else Color(0xFF14181F),
+        border = BorderStroke(
+            1.dp,
+            if (enabled) Color(0xFF00E5FF).copy(alpha = 0.28f) else Color.White.copy(alpha = 0.06f)
+        )
+    ) {
+        Text(
+            text = label,
+            color = if (enabled) Color(0xFF00E5FF) else Color.Gray.copy(alpha = 0.4f),
+            fontFamily = FontFamily.Monospace,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+        )
+    }
+}
+
+private class LineNumberEditText(context: Context) : EditText(context) {
+    private val gutterBgPaint = android.graphics.Paint().apply {
+        color = 0xFF161B22.toInt()
+        style = android.graphics.Paint.Style.FILL
+    }
+    private val dividerPaint = android.graphics.Paint().apply {
+        color = 0x22FFFFFF
+        strokeWidth = 1f
+    }
+    private val numPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0x80999999.toInt()
+        typeface = Typeface.MONOSPACE
+        textAlign = android.graphics.Paint.Align.RIGHT
+    }
+    private var lastDigits = 0
+    private var gutterWidthPx = 0
+
+    private fun syncGutter() {
+        val digits = maxOf(2, lineCount.toString().length)
+        if (digits != lastDigits) {
+            lastDigits = digits
+            val density = resources.displayMetrics.density
+            gutterWidthPx = ((digits * 8 + 16) * density).toInt()
+            setPadding(gutterWidthPx + (8 * density).toInt(), paddingTop, paddingRight, paddingBottom)
+        }
+    }
+
+    override fun onDraw(canvas: android.graphics.Canvas) {
+        syncGutter()
+        val gw = gutterWidthPx.toFloat()
+        val sx = scrollX.toFloat()
+        val sy = scrollY.toFloat()
+        canvas.drawRect(sx, sy, sx + gw, sy + height.toFloat(), gutterBgPaint)
+        canvas.drawLine(sx + gw, sy, sx + gw, sy + height.toFloat(), dividerPaint)
+
+        val l = layout
+        val txt = text
+        if (l != null && txt != null) {
+            numPaint.textSize = textSize * 0.85f
+            val firstLine = l.getLineForVertical(scrollY.coerceAtLeast(0))
+            val lastLine = l.getLineForVertical((scrollY + height).coerceAtLeast(0))
+            val firstStart = l.getLineStart(firstLine).coerceIn(0, txt.length)
+            var logicalLine = 1
+            for (idx in 0 until firstStart) {
+                if (txt[idx] == '\n') logicalLine++
+            }
+            val padRightPx = 6f * resources.displayMetrics.density
+            val topOffset = totalPaddingTop
+            for (i in firstLine..lastLine) {
+                val lineStart = l.getLineStart(i)
+                val isLogicalStart = (i == 0) || (lineStart > 0 && lineStart <= txt.length && txt[lineStart - 1] == '\n')
+                if (isLogicalStart) {
+                    val y = (l.getLineBaseline(i) + topOffset).toFloat()
+                    canvas.drawText(logicalLine.toString(), sx + gw - padRightPx, y, numPaint)
+                    logicalLine++
+                }
+            }
+        }
+        super.onDraw(canvas)
     }
 }
