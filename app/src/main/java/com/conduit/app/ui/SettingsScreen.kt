@@ -329,7 +329,76 @@ fun SettingsScreen(viewModel: ConduitViewModel) {
             }
         }
 
-        Spacer(modifier = Modifier.height(24.dp))
+                Spacer(modifier = Modifier.height(24.dp))
+
+        Text(
+            text = "FILE EXPLORER",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.primary,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.padding(bottom = 8.dp)
+        )
+
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            colors = CardDefaults.cardColors(containerColor = Color(0xFF161B22)),
+            shape = RoundedCornerShape(16.dp),
+            border = androidx.compose.foundation.BorderStroke(1.dp, Color.White.copy(alpha = 0.08f))
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable {
+                        viewModel.updateShowHiddenFiles(context, !viewModel.showHiddenFiles)
+                    }
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .background(
+                            if (viewModel.showHiddenFiles) Color(0xFF00E5FF).copy(alpha = 0.2f)
+                            else Color.White.copy(alpha = 0.05f),
+                            RoundedCornerShape(10.dp)
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Visibility,
+                        contentDescription = null,
+                        tint = if (viewModel.showHiddenFiles) Color(0xFF00E5FF) else Color.Gray,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+
+                Spacer(modifier = Modifier.width(12.dp))
+
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Show Hidden Files",
+                        color = Color.White,
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 15.sp
+                    )
+                    Text(
+                        text = "Display files and folders starting with '.' (e.g. .env, .gitignore)",
+                        color = Color.Gray,
+                        fontSize = 12.sp
+                    )
+                }
+
+                Switch(
+                    checked = viewModel.showHiddenFiles,
+                    onCheckedChange = { viewModel.updateShowHiddenFiles(context, it) },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color.Black,
+                        checkedTrackColor = Color(0xFF00E5FF)
+                    )
+                )
+            }
+        }
+Spacer(modifier = Modifier.height(24.dp))
     }
 }
 
