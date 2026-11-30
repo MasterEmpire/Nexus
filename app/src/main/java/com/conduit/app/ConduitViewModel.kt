@@ -437,6 +437,54 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
     var isEditLocked by mutableStateOf(true)
     var isLargeFileReadOnly by mutableStateOf(false)
     var largeFileTotalSizeLabel by mutableStateOf("")
+    var isChunkedEditMode by mutableStateOf(false)
+    var fullEditableLines: MutableList<String> = mutableListOf()
+        private set
+    var editChunkStartLine by mutableIntStateOf(0)
+    var editChunkEndLine by mutableIntStateOf(0)
+    val editChunkSize = 400
+
+    fun loadEditChunk(aroundLine: Int): String {
+        if (fullEditableLines.isEmpty()) {
+            editChunkStartLine = 0
+            editChunkEndLine = 0
+            return ""
+        }
+        val safeLine = aroundLine.coerceIn(0, fullEditableLines.lastIndex)
+        val start = (safeLine / editChunkSize) * editChunkSize
+        val end = minOf(fullEditableLines.size, start + editChunkSize)
+        editChunkStartLine = start
+        editChunkEndLine = end
+        return fullEditableLines.subList(start, end).joinToString("\n")
+    }
+
+    fun commitEditChunk(chunkText: String) {
+        if (!isChunkedEditMode || fullEditableLines.isEmpty()) return
+        val start = editChunkStartLine.coerceIn(0, fullEditableLines.size)
+        val end = editChunkEndLine.coerceIn(start, fullEditableLines.size)
+        val newLines = chunkText.split('\n')
+        fullEditableLines.subList(start, end).clear()
+        fullEditableLines.addAll(start, newLines)
+        editChunkEndLine = start + newLines.size
+    }
+
+    fun switchEditChunk(currentChunkText: String, deltaPages: Int, dirty: Boolean): String {
+        if (dirty) {
+            commitEditChunk(currentChunkText)
+            hasUnsavedChanges = true
+        }
+        if (fullEditableLines.isEmpty()) return ""
+        val targetStart = (editChunkStartLine + deltaPages * editChunkSize)
+            .coerceIn(0, fullEditableLines.lastIndex)
+        return loadEditChunk(targetStart)
+    }
+
+    fun getPreviewHtmlContent(currentEditorText: String): String {
+        if (isEditLocked) return editorText
+        if (!isChunkedEditMode) return currentEditorText
+        commitEditChunk(currentEditorText)
+        return fullEditableLines.joinToString("\n")
+    }
     private var activeAiJob: kotlinx.coroutines.Job? = null
 
     fun cancelAiRequest() {
@@ -2911,19 +2959,24 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
         isDataLoading = true
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val maxFullReadBytes = 3 * 1024 * 1024L
-                val previewBytesLimit = 512 * 1024
+                val maxFullReadBytes = 20 * 1024 * 1024L
+                val chunkThresholdBytes = 120 * 1024L
+                val previewBytesLimit = 1024 * 1024
                 val fileLength = file.length()
-                val tooLarge = fileLength > maxFullReadBytes
-                val content = if (tooLarge) {
+                val overHardLimit = fileLength > maxFullReadBytes
+                val content = if (overHardLimit) {
                     val buf = ByteArray(previewBytesLimit)
                     val readCount = file.inputStream().use { it.read(buf) }.coerceAtLeast(0)
                     String(buf, 0, readCount, Charsets.UTF_8) +
-                        "\n\n... [Preview truncated: showing first 512 KB of ${FileScanner.formatSize(fileLength)}] ..."
+                        "\n\n... [Preview truncated: showing first 1 MB of ${FileScanner.formatSize(fileLength)}] ..."
                 } else {
                     file.readText()
                 }
                 val rawLines = content.lines()
+                val isMinifiedGiantLine = !overHardLimit && rawLines.size <= 5 && fileLength > 250 * 1024L
+                val tooLargeToEdit = overHardLimit || isMinifiedGiantLine
+                val chunked = !tooLargeToEdit && (fileLength > chunkThresholdBytes || rawLines.size > 2000)
+
                 val safeLines = if (rawLines.any { it.length > 2000 }) {
                     rawLines.flatMap { line ->
                         if (line.length > 2000) line.chunked(2000) else listOf(line)
@@ -2933,9 +2986,13 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
                 withContext(Dispatchers.Main) {
                     editingFile = file
                     editingVirtualPath = virtualZipPath
-                    isLargeFileReadOnly = tooLarge
-                    largeFileTotalSizeLabel = if (tooLarge) FileScanner.formatSize(fileLength) else ""
-                    if (virtualZipPath == null && !tooLarge) {
+                    isLargeFileReadOnly = tooLargeToEdit
+                    isChunkedEditMode = chunked
+                    fullEditableLines = if (chunked) rawLines.toMutableList() else mutableListOf()
+                    editChunkStartLine = 0
+                    editChunkEndLine = 0
+                    largeFileTotalSizeLabel = if (tooLargeToEdit) FileScanner.formatSize(fileLength) else ""
+                    if (virtualZipPath == null && !tooLargeToEdit && !chunked) {
                         savedStateHandle["editingFilePath"] = file.absolutePath
                     } else {
                         savedStateHandle.remove<String>("editingFilePath")
@@ -2950,6 +3007,8 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
                     isLargeFileReadOnly = false
+                    isChunkedEditMode = false
+                    fullEditableLines.clear()
                     editorText = "Error reading file: ${e.message}"
                     editorLines = listOf("Error reading file: ${e.message}")
                     isDataLoading = false
@@ -2962,12 +3021,66 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
         editingFile = null
         editingVirtualPath = null
         isLargeFileReadOnly = false
+        isChunkedEditMode = false
+        fullEditableLines.clear()
+        editChunkStartLine = 0
+        editChunkEndLine = 0
         largeFileTotalSizeLabel = ""
         savedStateHandle.remove<String>("editingFilePath")
         recoveryFile?.delete()
         editorText = ""
         editorLines = emptyList()
         hasUnsavedChanges = false
+    }
+
+    fun saveActiveEditorContent(currentEditorText: String, closeAfter: Boolean = false) {
+        if (!isChunkedEditMode) {
+            saveCurrentFile(currentEditorText, closeAfter = closeAfter)
+            return
+        }
+        commitEditChunk(currentEditorText)
+        val linesSnapshot = fullEditableLines.toList()
+        val virtualTarget = editingVirtualPath
+        val rec = recoveryFile
+        val file = editingFile ?: return
+        isDataLoading = true
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val fullText = linesSnapshot.joinToString("\n")
+                file.writeText(fullText)
+                rec?.delete()
+                if (virtualTarget != null) {
+                    ZipArchiveManager.stagePutFile(virtualTarget, file)
+                }
+                val safeLines = if (linesSnapshot.any { it.length > 2000 }) {
+                    linesSnapshot.flatMap { line ->
+                        if (line.length > 2000) line.chunked(2000) else listOf(line)
+                    }
+                } else linesSnapshot
+
+                withContext(Dispatchers.Main) {
+                    editorText = fullText
+                    editorLines = safeLines
+                    hasUnsavedChanges = false
+                    isEditLocked = true
+                    isDataLoading = false
+                    if (virtualTarget != null) {
+                        syncZipEditState()
+                        appContext?.let { ctx ->
+                            android.widget.Toast.makeText(
+                                ctx,
+                                "Staged in archive — tap 'Save Zip' to repack",
+                                android.widget.Toast.LENGTH_SHORT
+                            ).show()
+                            refreshCurrentExplorerView(ctx)
+                        }
+                    }
+                    if (closeAfter) closeEditor()
+                }
+            } catch (_: Exception) {
+                withContext(Dispatchers.Main) { isDataLoading = false }
+            }
+        }
     }
 
     fun saveCurrentFile(textToSave: String, closeAfter: Boolean = false) {
