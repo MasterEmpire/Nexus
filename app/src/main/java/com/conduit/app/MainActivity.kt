@@ -60,11 +60,16 @@ class MainActivity : ComponentActivity() {
         }
     }
     private val viewModel: ConduitViewModel by viewModels()
+    private var pendingDeferredIntent: Intent? = null
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        handlePickerIntent(intent)
+        if (SharedRuntimeLoader.isLoaded) {
+            handlePickerIntent(intent)
+        } else {
+            pendingDeferredIntent = intent
+        }
     }
 
     private fun handlePickerIntent(inIntent: Intent?) {
@@ -142,17 +147,23 @@ class MainActivity : ComponentActivity() {
 
     private fun runBootstrapInit(): Pair<String, String?>? {
         return try {
+            SharedRuntimeLoader.tryLoadExisting(this)
             if (!Python.isStarted()) {
                 Python.start(AndroidPlatform(this))
             }
-            handlePickerIntent(intent)
             viewModel.loadQuickPills(this)
             viewModel.loadPinnedPaths(this)
-            viewModel.loadFavoritePaths(this)
             viewModel.loadFolderCache(this)
             viewModel.initRecovery(cacheDir)
             viewModel.loadSettings(this)
-            SharedRuntimeLoader.tryLoadExisting(this)
+            if (SharedRuntimeLoader.isLoaded) {
+                viewModel.loadFavoritePaths(this)
+                val targetIntent = pendingDeferredIntent ?: intent
+                pendingDeferredIntent = null
+                handlePickerIntent(targetIntent)
+            } else {
+                pendingDeferredIntent = intent
+            }
             null
         } catch (t: Throwable) {
             val savedPath = CrashBootstrap.logHandledThrowable(this, "BOOT_INIT", t)
@@ -225,6 +236,11 @@ class MainActivity : ComponentActivity() {
                             loadingMsg = status
                         }
                         if (loaded) {
+                            viewModel.loadFavoritePaths(this@MainActivity)
+                            pendingDeferredIntent?.let { deferred ->
+                                pendingDeferredIntent = null
+                                handlePickerIntent(deferred)
+                            }
                             isReady = true
                         } else {
                             loadingMsg = "Failed loading shared runtime. Check internet or storage permissions."
