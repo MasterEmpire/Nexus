@@ -157,7 +157,7 @@ fun ExplorerScreen(viewModel: ConduitViewModel) {
             } else if (currentCategory == "Search Results" && viewModel.searchQuery.isNotBlank()) {
                 val target = if (viewModel.explorerPath != "/storage/emulated/0") viewModel.explorerPath else null
                 val results = withContext(Dispatchers.IO) {
-                    FileScanner.searchFilesNative(context, viewModel.searchQuery, target)
+                    FileScanner.searchFilesNative(context, viewModel.searchQuery, target, viewModel.showHiddenFiles)
                 }
                 viewModel.explorerFiles = results.sortedByDescending { it.path in viewModel.pinnedPaths }
             } else if (currentCategory != null) {
@@ -1007,7 +1007,18 @@ fun ExplorerScreen(viewModel: ConduitViewModel) {
         ) {
             val extractCount = viewModel.extractionQueue.size
             val extractWord = if (extractCount == 1) "item" else "items"
-            val extractTitle = if (inFolderDest) "Extract $extractCount $extractWord into $destFolderName?" else "Open a folder to extract ($extractCount)"
+            val singleZipFolder = if (extractCount == 1) {
+                val first = viewModel.extractionQueue.first()
+                val src = if (first.path.contains("!/")) ZipArchiveManager.getRootArchivePath(first.path) else first.path
+                java.io.File(src).name.removeSuffix(".zip").removeSuffix(".ZIP").ifBlank { "Extracted" }
+            } else {
+                "<archive>/"
+            }
+            val extractTitle = when {
+                !inFolderDest -> "Open a folder to extract ($extractCount)"
+                viewModel.extractIntoSubfolder -> "Extract into $destFolderName/$singleZipFolder/"
+                else -> "Extract $extractCount $extractWord into $destFolderName?"
+            }
             Surface(
                 color = Color(0xFF1F2937),
                 shape = RoundedCornerShape(24.dp),
@@ -1015,34 +1026,58 @@ fun ExplorerScreen(viewModel: ConduitViewModel) {
                 modifier = Modifier.fillMaxWidth(),
                 border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF69F0AE).copy(alpha = 0.5f))
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = extractTitle,
-                        color = Color.White,
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                    TextButton(
-                        onClick = { viewModel.cancelExtraction() },
-                        modifier = Modifier.padding(end = 6.dp)
+                Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("Cancel", color = Color.Gray)
+                        Text(
+                            text = extractTitle,
+                            color = Color.White,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        FilterChip(
+                            selected = viewModel.extractIntoSubfolder,
+                            onClick = { viewModel.extractIntoSubfolder = !viewModel.extractIntoSubfolder },
+                            label = { Text("Subfolder", fontSize = 11.sp) },
+                            leadingIcon = if (viewModel.extractIntoSubfolder) {
+                                { Icon(Icons.Default.Check, null, modifier = Modifier.size(14.dp)) }
+                            } else {
+                                { Icon(Icons.Default.CreateNewFolder, null, modifier = Modifier.size(14.dp)) }
+                            },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = Color(0xFF69F0AE).copy(alpha = 0.2f),
+                                selectedLabelColor = Color(0xFF69F0AE),
+                                selectedLeadingIconColor = Color(0xFF69F0AE)
+                            )
+                        )
                     }
-                    Button(
-                        onClick = {
-                            if (inFolderDest) viewModel.startExtraction(context)
-                            else openCategory("Internal Storage")
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF69F0AE))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(if (inFolderDest) "Extract" else "Browse", color = Color.Black, fontWeight = FontWeight.Bold)
+                        TextButton(
+                            onClick = { viewModel.cancelExtraction() },
+                            modifier = Modifier.padding(end = 6.dp)
+                        ) {
+                            Text("Cancel", color = Color.Gray)
+                        }
+                        Button(
+                            onClick = {
+                                if (inFolderDest) viewModel.startExtraction(context)
+                                else openCategory("Internal Storage")
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF69F0AE))
+                        ) {
+                            Text(if (inFolderDest) "Extract" else "Browse", color = Color.Black, fontWeight = FontWeight.Bold)
+                        }
                     }
                 }
             }
@@ -1501,18 +1536,85 @@ fun ExplorerScreen(viewModel: ConduitViewModel) {
 
         if (showPropertyDialog && selectedFiles.isNotEmpty()) {
             val isSingle = selectedFiles.size == 1
-            val firstFile = java.io.File(selectedFiles.first().path)
+            val firstItem = selectedFiles.first()
+            val firstIsVirtual = firstItem.path.contains("!/")
+            val firstFile = java.io.File(firstItem.path)
 
-            val totalBytes = selectedFiles.sumOf { item ->
-                val f = java.io.File(item.path)
-                if (f.isFile) f.length() else 0L
+            var computedBytes by remember(selectedFiles) { mutableStateOf<Long?>(null) }
+            var computedFileCount by remember(selectedFiles) { mutableIntStateOf(0) }
+            var computedFolderCount by remember(selectedFiles) { mutableIntStateOf(0) }
+
+            LaunchedEffect(selectedFiles) {
+                val stats = withContext(Dispatchers.IO) {
+                    var bytes = 0L
+                    var files = 0
+                    var folders = 0
+                    val visited = HashSet<String>()
+
+                    fun walkRealDir(dir: java.io.File) {
+                        val canon = try { dir.canonicalPath } catch (_: Exception) { dir.absolutePath }
+                        if (!visited.add(canon)) return
+                        val children = dir.listFiles() ?: return
+                        for (child in children) {
+                            if (child.isDirectory) {
+                                folders++
+                                walkRealDir(child)
+                            } else {
+                                files++
+                                bytes += child.length()
+                            }
+                        }
+                    }
+
+                    selectedFiles.forEach { item ->
+                        if (item.path.contains("!/")) {
+                            val (layer, rawInt) = ZipArchiveManager.splitVirtualPath(item.path)
+                            val norm = ZipArchiveManager.normalizeEntryPath(rawInt)
+                            val entries = ZipArchiveManager.resolveEntries(context, layer)
+                            val target = entries[norm]
+                            if (target != null) {
+                                if (!target.isDir) {
+                                    files++
+                                    bytes += target.size
+                                } else {
+                                    folders++
+                                    entries.values.filter { it.path.startsWith("$norm/") }.forEach { sub ->
+                                        if (sub.isDir) folders++ else {
+                                            files++
+                                            bytes += sub.size
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            val f = java.io.File(item.path)
+                            if (f.isDirectory) {
+                                folders++
+                                walkRealDir(f)
+                            } else if (f.exists()) {
+                                files++
+                                bytes += f.length()
+                            }
+                        }
+                    }
+                    Triple(bytes, files, folders)
+                }
+                computedBytes = stats.first
+                computedFileCount = stats.second
+                computedFolderCount = stats.third
             }
-            val formattedTotalSize = FileScanner.formatSize(totalBytes)
+
+            val formattedTotalSize = computedBytes?.let { b ->
+                val base = FileScanner.formatSize(b)
+                if (computedFolderCount > 0 || !isSingle) {
+                    "$base ($computedFileCount ${if (computedFileCount == 1) "file" else "files"}, $computedFolderCount ${if (computedFolderCount == 1) "folder" else "folders"})"
+                } else base
+            } ?: "Calculating..."
 
             val parentDirs = selectedFiles.map { item ->
                 val path = item.path
                 if (path.contains("!/")) {
-                    path.substringBefore("!/")
+                    ZipArchiveManager.getRootArchivePath(path).let { java.io.File(it).parent ?: "/storage/emulated/0" }
                 } else {
                     java.io.File(path).parent ?: "/storage/emulated/0"
                 }
@@ -1531,14 +1633,16 @@ fun ExplorerScreen(viewModel: ConduitViewModel) {
                 text = {
                     Column {
                         if (isSingle) {
-                            Text("Name: ${firstFile.name}", style = MaterialTheme.typography.bodyMedium, color = Color.White)
+                            Text("Name: ${firstItem.name}", style = MaterialTheme.typography.bodyMedium, color = Color.White)
                             Spacer(modifier = Modifier.height(4.dp))
-                            Text("Path: ${firstFile.absolutePath}", style = MaterialTheme.typography.bodySmall, color = Color.Gray)
+                            Text("Path: ${firstItem.path}", style = MaterialTheme.typography.bodySmall, color = Color.Gray)
                             Spacer(modifier = Modifier.height(4.dp))
-                            val sizeStr = if (firstFile.isDirectory) "--" else FileScanner.formatSize(firstFile.length())
-                            Text("Size: $sizeStr", style = MaterialTheme.typography.bodySmall, color = Color.White)
+                            Text("Size: $formattedTotalSize", style = MaterialTheme.typography.bodySmall, color = Color(0xFF00E5FF), fontWeight = FontWeight.Bold)
                             Spacer(modifier = Modifier.height(2.dp))
-                            Text("Modified: ${java.util.Date(firstFile.lastModified())}", style = MaterialTheme.typography.bodySmall, color = Color.Gray)
+                            val modTime = if (firstIsVirtual) firstItem.lastModified else firstFile.lastModified()
+                            if (modTime > 0L) {
+                                Text("Modified: ${java.util.Date(modTime)}", style = MaterialTheme.typography.bodySmall, color = Color.Gray)
+                            }
                         } else {
                             Text("Count: ${selectedFiles.size} items selected", style = MaterialTheme.typography.bodyMedium, color = Color.White)
                             Spacer(modifier = Modifier.height(4.dp))
