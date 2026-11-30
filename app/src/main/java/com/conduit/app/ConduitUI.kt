@@ -69,7 +69,7 @@ fun ConduitIDE(viewModel: ConduitViewModel) {
 
     ModalNavigationDrawer(
         drawerState = drawerState,
-        gesturesEnabled = viewModel.editingFile == null,
+        gesturesEnabled = viewModel.editingFile == null && viewModel.viewingImageTitle == null,
         drawerContent = {
             ModalDrawerSheet(
                 modifier = Modifier.fillMaxWidth(0.8f)
@@ -90,6 +90,7 @@ fun ConduitIDE(viewModel: ConduitViewModel) {
             }
         }
     ) {
+        Box(modifier = Modifier.fillMaxSize()) {
         if (viewModel.editingFile != null) {
             TextEditorScreen(viewModel, onBack = { viewModel.closeEditor() })
         } else {
@@ -167,7 +168,7 @@ fun ConduitIDE(viewModel: ConduitViewModel) {
                                     viewModel.isScanningExplorer = true
                                     scope.launch(Dispatchers.IO) {
                                         val target = if (viewModel.explorerCategory == "Internal Storage" && viewModel.explorerPath != "/storage/emulated/0" && !viewModel.explorerPath.contains("!/")) viewModel.explorerPath else null
-                                        val results = FileScanner.searchFilesNative(context, q, target)
+                                        val results = FileScanner.searchFilesNative(context, q, target, viewModel.showHiddenFiles)
                                         val sorted = viewModel.sortWithPins(results)
                                         withContext(Dispatchers.Main) {
                                             if (viewModel.explorerCategory != "Search Results") {
@@ -285,6 +286,10 @@ fun ConduitIDE(viewModel: ConduitViewModel) {
                 }
             }
         }
+    }
+    if (viewModel.viewingImageTitle != null) {
+        ImageViewerOverlay(viewModel)
+    }
     }
 }
 }
