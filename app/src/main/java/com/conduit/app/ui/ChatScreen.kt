@@ -354,16 +354,28 @@ fun ChatScreen(
                         textStyle = MaterialTheme.typography.bodyMedium
                     )
 
-                    IconButton(
-                        onClick = onSend,
-                        enabled = !isThinking,
-                        modifier = Modifier.padding(bottom = 4.dp)
-                    ) {
-                        Icon(
-                            Icons.Default.Send, 
-                            null, 
-                            tint = if (input.isNotBlank() || stagedFiles.isNotEmpty()) MaterialTheme.colorScheme.primary else Color.Gray
-                        )
+                    if (isThinking) {
+                        IconButton(
+                            onClick = { viewModel.cancelAiRequest() },
+                            modifier = Modifier.padding(bottom = 4.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.StopCircle,
+                                contentDescription = "Stop AI",
+                                tint = Color(0xFFFF5252)
+                            )
+                        }
+                    } else {
+                        IconButton(
+                            onClick = onSend,
+                            modifier = Modifier.padding(bottom = 4.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.Send,
+                                null,
+                                tint = if (input.isNotBlank() || stagedFiles.isNotEmpty()) MaterialTheme.colorScheme.primary else Color.Gray
+                            )
+                        }
                     }
                 }
             }
