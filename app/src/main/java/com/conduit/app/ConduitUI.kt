@@ -211,7 +211,7 @@ fun ConduitIDE(viewModel: ConduitViewModel) {
                                         }
                                     }
                                 }
-                                val canCreateHere = (viewModel.explorerCategory == "Internal Storage" || viewModel.explorerCategory == "Downloads") && !viewModel.explorerPath.contains("!/")
+                                val canCreateHere = viewModel.explorerCategory == "Internal Storage" || viewModel.explorerCategory == "Downloads"
                                 if (canCreateHere) {
                                     IconButton(onClick = { viewModel.showExplorerCreateDialog = true }) {
                                         Icon(Icons.Default.Add, null, tint = MaterialTheme.colorScheme.primary)
