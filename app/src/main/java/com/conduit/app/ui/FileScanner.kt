@@ -152,13 +152,16 @@ object FileScanner {
     fun getDirectoryContents(
         path: String,
         sortOrder: SortOrder = SortOrder.NAME_ASC,
-        cache: MutableMap<String, Pair<Long, Int>>? = null
+        cache: MutableMap<String, Pair<Long, Int>>? = null,
+        showHidden: Boolean = false
     ): List<FileItem> {
         val directory = File(path)
         val items = mutableListOf<FileItem>()
         try {
             if (directory.exists() && directory.isDirectory) {
-                val files = directory.listFiles()?.filter { !it.name.startsWith(".") }
+                val files = directory.listFiles()?.let { list ->
+                    if (showHidden) list.toList() else list.filter { !it.name.startsWith(".") }
+                }
                 files?.forEach { file ->
                     val isDir = file.isDirectory
                     val (fileIcon, fileColor) = resolveIconAndColor(file.name, isDirectory = isDir)
@@ -170,7 +173,9 @@ object FileScanner {
                         val count = if (cached != null && cached.first == lastMod) {
                             cached.second
                         } else {
-                            val freshCount = file.listFiles()?.filter { !it.name.startsWith(".") }?.size ?: 0
+                            val freshCount = file.listFiles()?.let { list ->
+                                if (showHidden) list.size else list.count { !it.name.startsWith(".") }
+                            } ?: 0
                             cache?.put(file.absolutePath, lastMod to freshCount)
                             freshCount
                         }
@@ -214,7 +219,7 @@ object FileScanner {
         return items.sortedWith(comparator)
     }
 
-    fun getRecentFiles(context: Context): List<FileItem> {
+    fun getRecentFiles(context: Context, showHidden: Boolean = false): List<FileItem> {
         val files = mutableListOf<FileItem>()
         val uri = MediaStore.Files.getContentUri("external")
         val projection = arrayOf(
@@ -243,7 +248,7 @@ object FileScanner {
             var count = 0
             while (cursor.moveToNext() && count < 50) {
                 val path = cursor.getString(pathCol) ?: ""
-                if (path.isEmpty() || path.split("/").any { it.startsWith(".") }) continue
+                if (path.isEmpty() || (!showHidden && path.split("/").any { it.startsWith(".") })) continue
                 val f = File(path)
                 if (!f.exists() || f.isDirectory) continue
 
@@ -340,7 +345,7 @@ object FileScanner {
         return dirMap.values.toList().sortedBy { it.name.lowercase() } + fileList.sortedBy { it.name.lowercase() }
     }
 
-    fun searchFilesNative(context: Context, query: String, searchPath: String? = null): List<FileItem> {
+    fun searchFilesNative(context: Context, query: String, searchPath: String? = null, showHidden: Boolean = false): List<FileItem> {
         val files = mutableListOf<FileItem>()
         val uri = MediaStore.Files.getContentUri("external")
         val projection = arrayOf(
@@ -379,7 +384,7 @@ object FileScanner {
             var count = 0
             while (cursor.moveToNext() && count < 100) {
                 val path = cursor.getString(pathCol) ?: ""
-                if (path.isEmpty() || path.split("/").any { it.startsWith(".") }) continue
+                if (path.isEmpty() || (!showHidden && path.split("/").any { it.startsWith(".") })) continue
                 val f = File(path)
                 if (!f.exists()) continue
 
