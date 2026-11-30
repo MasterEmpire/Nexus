@@ -11,6 +11,14 @@ import org.json.JSONObject
 import com.chaquo.python.Python
 import java.util.concurrent.TimeUnit
 import android.content.Context
+import java.io.IOException
+import kotlin.coroutines.resume
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.suspendCancellableCoroutine
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.Response
 
 object SupabaseClient {
     private val client = OkHttpClient.Builder()
@@ -39,18 +47,33 @@ object SupabaseClient {
             .url(BASE_URL)
             .post(body)
             .build()
-        try { 
-            client.newCall(request).execute().use { response ->
-                val raw = response.body?.string() ?: "{}"
-                val cleaned = extractJson(raw)
-                if (cleaned.trim().startsWith("{") || cleaned.trim().startsWith("[")) {
-                    cleaned
-                } else {
-                    JSONObject().put("error", raw).toString()
+        suspendCancellableCoroutine { cont ->
+            val call = client.newCall(request)
+            cont.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) {
+                        cont.resume(JSONObject().put("error", "Network failure: ${e.message}").toString())
+                    }
                 }
-            }
-        } catch (e: Exception) {
-            JSONObject().put("error", "Network failure: ${e.message}").toString()
+
+                override fun onResponse(call: Call, response: Response) {
+                    response.use { resp ->
+                        val result = try {
+                            val raw = resp.body?.string() ?: "{}"
+                            val cleaned = extractJson(raw)
+                            if (cleaned.trim().startsWith("{") || cleaned.trim().startsWith("[")) {
+                                cleaned
+                            } else {
+                                JSONObject().put("error", raw).toString()
+                            }
+                        } catch (e: Exception) {
+                            JSONObject().put("error", "Network failure: ${e.message}").toString()
+                        }
+                        if (cont.isActive) cont.resume(result)
+                    }
+                }
+            })
         }
     }
 
@@ -114,7 +137,7 @@ object SupabaseClient {
         var shouldContinue = true
         var loopCount = 0
 
-        while (shouldContinue && loopCount < 5) {
+        while (shouldContinue && loopCount < 5 && currentCoroutineContext().isActive) {
             loopCount++
             onStatusUpdate(if (loopCount == 1) "Thinking..." else "Analyzing Result...")
             val payload = JSONObject().apply {
