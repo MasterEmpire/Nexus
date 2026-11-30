@@ -1780,60 +1780,6 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
     }
     private fun resolveDestinationDirectory(): File {
         val destPath = if (explorerPath.contains("!/")) {
-            explorerPath.substringBefore("!/").let { File(it).parent ?: "/storage/emulated/0" }
-        } else {
-            explorerPath
-        }
-        return File(destPath)
-    }
-
-    private fun normalizeZipEntryName(raw: String): String {
-        var name = raw.replace("\\", "/")
-        while (name.contains("//")) name = name.replace("//", "/")
-        while (name.startsWith("/")) name = name.substring(1)
-        while (name.startsWith("./")) name = name.substring(2)
-        return name
-    }
-
-    private fun copyFileOrDir(src: File, dst: File, overwrite: Boolean) {
-        if (src.isDirectory) {
-            if (dst.exists() && !dst.isDirectory) {
-                if (overwrite) {
-                    if (!dst.delete()) throw Exception("Cannot overwrite file ${dst.name}")
-                } else {
-                    throw Exception("${dst.name} already exists")
-                }
-            }
-            if (!dst.exists() && !dst.mkdirs()) {
-                throw Exception("Cannot create folder ${dst.name}")
-            }
-            val children = src.listFiles() ?: emptyArray()
-            for (child in children) {
-                copyFileOrDir(child, File(dst, child.name), overwrite)
-            }
-        } else {
-            dst.parentFile?.let { parent ->
-                if (!parent.exists() && !parent.mkdirs()) {
-                    throw Exception("Cannot create folder ${parent.name}")
-                }
-            }
-            if (dst.exists()) {
-                if (!overwrite) return
-                if (dst.isDirectory) {
-                    if (!dst.deleteRecursively()) throw Exception("Cannot overwrite folder ${dst.name}")
-                } else if (!dst.delete()) {
-                    throw Exception("Cannot overwrite ${dst.name}")
-                }
-            }
-            src.inputStream().use { input ->
-                dst.outputStream().use { output ->
-                    input.copyTo(output)
-                }
-            }
-        }
-    }
-    private fun resolveDestinationDirectory(): File {
-        val destPath = if (explorerPath.contains("!/")) {
             ZipArchiveManager.getRootArchivePath(explorerPath).let { File(it).parent ?: "/storage/emulated/0" }
         } else {
             explorerPath
