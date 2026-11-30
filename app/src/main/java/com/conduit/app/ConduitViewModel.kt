@@ -435,6 +435,46 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
     var hasUnsavedChanges by mutableStateOf(false)
     private var recoveryFile: File? = null
     var isEditLocked by mutableStateOf(true)
+    var isLargeFileReadOnly by mutableStateOf(false)
+    var largeFileTotalSizeLabel by mutableStateOf("")
+    private var activeAiJob: kotlinx.coroutines.Job? = null
+
+    fun cancelAiRequest() {
+        activeAiJob?.cancel()
+        activeAiJob = null
+        aiStatus = null
+        scriptProgress = 0f
+        viewModelScope.launch(Dispatchers.IO) {
+            try { executor.callAttr("request_stop") } catch (_: Exception) {}
+        }
+    }
+
+    fun persistRecoveryDraft(text: String) {
+        val rec = recoveryFile ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            try { rec.writeText(text) } catch (_: Exception) {}
+        }
+    }
+
+    fun clearAppCache(context: android.content.Context): Long {
+        var freed = 0L
+        val stagingName = "zip_staging"
+        fun deleteSafe(f: File) {
+            if (f.isDirectory) {
+                f.listFiles()?.forEach { deleteSafe(it) }
+                f.delete()
+            } else {
+                val len = f.length()
+                if (f.delete()) freed += len
+            }
+        }
+        context.cacheDir.listFiles()?.forEach { child ->
+            if (hasUnsavedZipChanges && child.name == stagingName) return@forEach
+            if (editingFile != null && child.name == "editor_recovery.tmp") return@forEach
+            deleteSafe(child)
+        }
+        return freed
+    }
 
     fun syncZipEditState() {
         val roots = ZipArchiveManager.getModifiedRootArchives()
@@ -999,7 +1039,8 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
         chatInput = ""
         stagedFiles = emptyList()
 
-        viewModelScope.launch {
+        activeAiJob = viewModelScope.launch {
+            try {
             aiStatus = "Thinking..."
             
             val localTimestamp = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", java.util.Locale.US).apply {
@@ -1137,6 +1178,12 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
 
             syncCwd()
             aiStatus = null
+            } catch (_: kotlinx.coroutines.CancellationException) {
+                aiStatus = null
+                scriptProgress = 0f
+            } finally {
+                activeAiJob = null
+            }
         }
     }
 
@@ -2918,7 +2965,18 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
         isDataLoading = true
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val content = file.readText()
+                val maxFullReadBytes = 3 * 1024 * 1024L
+                val previewBytesLimit = 512 * 1024
+                val fileLength = file.length()
+                val tooLarge = fileLength > maxFullReadBytes
+                val content = if (tooLarge) {
+                    val buf = ByteArray(previewBytesLimit)
+                    val readCount = file.inputStream().use { it.read(buf) }.coerceAtLeast(0)
+                    String(buf, 0, readCount, Charsets.UTF_8) +
+                        "\n\n... [Preview truncated: showing first 512 KB of ${FileScanner.formatSize(fileLength)}] ..."
+                } else {
+                    file.readText()
+                }
                 val rawLines = content.lines()
                 val safeLines = if (rawLines.any { it.length > 2000 }) {
                     rawLines.flatMap { line ->
@@ -2929,7 +2987,9 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
                 withContext(Dispatchers.Main) {
                     editingFile = file
                     editingVirtualPath = virtualZipPath
-                    if (virtualZipPath == null) {
+                    isLargeFileReadOnly = tooLarge
+                    largeFileTotalSizeLabel = if (tooLarge) FileScanner.formatSize(fileLength) else ""
+                    if (virtualZipPath == null && !tooLarge) {
                         savedStateHandle["editingFilePath"] = file.absolutePath
                     } else {
                         savedStateHandle.remove<String>("editingFilePath")
@@ -2943,6 +3003,7 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
+                    isLargeFileReadOnly = false
                     editorText = "Error reading file: ${e.message}"
                     editorLines = listOf("Error reading file: ${e.message}")
                     isDataLoading = false
@@ -2954,6 +3015,8 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
     fun closeEditor() {
         editingFile = null
         editingVirtualPath = null
+        isLargeFileReadOnly = false
+        largeFileTotalSizeLabel = ""
         savedStateHandle.remove<String>("editingFilePath")
         recoveryFile?.delete()
         editorText = ""
@@ -2961,12 +3024,14 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
         hasUnsavedChanges = false
     }
 
-    fun saveCurrentFile(textToSave: String) {
+    fun saveCurrentFile(textToSave: String, closeAfter: Boolean = false) {
         val virtualTarget = editingVirtualPath
+        val rec = recoveryFile
         editingFile?.let { file ->
             viewModelScope.launch(Dispatchers.IO) {
                 try {
                     file.writeText(textToSave)
+                    rec?.delete()
                     if (virtualTarget != null) {
                         ZipArchiveManager.stagePutFile(virtualTarget, file)
                     }
@@ -2992,6 +3057,9 @@ class ConduitViewModel(private val savedStateHandle: SavedStateHandle) : ViewMod
                                 ).show()
                                 refreshCurrentExplorerView(ctx)
                             }
+                        }
+                        if (closeAfter) {
+                            closeEditor()
                         }
                     }
                 } catch (e: Exception) { }
