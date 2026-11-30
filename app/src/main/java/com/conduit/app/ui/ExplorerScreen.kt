@@ -135,7 +135,7 @@ fun ExplorerScreen(viewModel: ConduitViewModel) {
     var showMoreMenu by remember { mutableStateOf(false) }
 
     val bottomBarPadding by animateDpAsState(
-        targetValue = if (selectedFiles.isNotEmpty() || viewModel.isExtractionMode || viewModel.isTransferMode || viewModel.isShareSaveMode) 96.dp else 16.dp,
+        targetValue = if (selectedFiles.isNotEmpty() || viewModel.isExtractionMode || viewModel.isTransferMode || viewModel.isShareSaveMode || viewModel.hasUnsavedZipChanges) 96.dp else 16.dp,
         label = "bottomBarPadding"
     )
     val loadFolder = { path: String -> viewModel.loadExplorerFolder(path, context) }
@@ -187,12 +187,22 @@ fun ExplorerScreen(viewModel: ConduitViewModel) {
         } else if (currentCategory == "Internal Storage" && viewModel.explorerPath != "/storage/emulated/0") {
             val current = viewModel.explorerPath
             val parent = if (current.contains("!/")) {
-                val zipPart = current.substringBefore("!/")
-                val intPart = current.substringAfter("!/").removeSuffix("/")
-                if (intPart.isEmpty()) java.io.File(zipPart).parent ?: "/storage/emulated/0"
-                else {
-                    val p = java.io.File(intPart).parent ?: ""
-                    if (p.isEmpty()) "$zipPart!/" else "$zipPart!/$p/"
+                val lastSep = current.lastIndexOf("!/")
+                val archivePrefix = current.substring(0, lastSep)
+                val intPart = current.substring(lastSep + 2).removeSuffix("/")
+                if (intPart.isEmpty()) {
+                    if (archivePrefix.contains("!/")) {
+                        val outerSep = archivePrefix.lastIndexOf("!/")
+                        val outerPrefix = archivePrefix.substring(0, outerSep)
+                        val relArchive = archivePrefix.substring(outerSep + 2)
+                        val relParent = relArchive.substringBeforeLast('/', "")
+                        if (relParent.isEmpty()) "$outerPrefix!/" else "$outerPrefix!/$relParent/"
+                    } else {
+                        java.io.File(archivePrefix).parent ?: "/storage/emulated/0"
+                    }
+                } else {
+                    val p = intPart.substringBeforeLast('/', "")
+                    if (p.isEmpty()) "$archivePrefix!/" else "$archivePrefix!/$p/"
                 }
             } else {
                 java.io.File(current).parent ?: "/storage/emulated/0"
@@ -423,23 +433,27 @@ fun ExplorerScreen(viewModel: ConduitViewModel) {
 
                                     segments.forEach { segment ->
                                         if (segment.isNotEmpty()) {
-                                            if (segment.endsWith("!")) {
-                                                accumulatedPath += "/$segment/"
-                                            } else if (accumulatedPath.contains("!/")) {
-                                                accumulatedPath += "$segment/"
-                                            } else {
-                                                accumulatedPath += "/$segment"
+                                            accumulatedPath = when {
+                                                segment.endsWith("!") -> {
+                                                    if (accumulatedPath.endsWith("/")) "$accumulatedPath$segment/"
+                                                    else "$accumulatedPath/$segment/"
+                                                }
+                                                accumulatedPath.contains("!/") -> {
+                                                    if (accumulatedPath.endsWith("/")) "$accumulatedPath$segment/"
+                                                    else "$accumulatedPath/$segment/"
+                                                }
+                                                else -> "$accumulatedPath/$segment"
                                             }
-                                            
+
                                             val targetPath = accumulatedPath.replace("!//", "!/")
-                                            
+
                                             Icon(Icons.Default.ChevronRight, null, modifier = Modifier.size(14.dp), tint = Color.Gray)
                                             Text(
                                                 text = segment.removeSuffix("!"),
                                                 color = if (currentPath == targetPath) Color(0xFF00E5FF) else Color.Gray,
                                                 fontWeight = if (currentPath == targetPath) FontWeight.Bold else FontWeight.Normal,
                                                 fontSize = 14.sp,
-                                                modifier = Modifier.clickable { viewModel.loadExplorerFolder(targetPath) }
+                                                modifier = Modifier.clickable { loadFolder(targetPath) }
                                             )
                                         }
                                     }
@@ -724,7 +738,7 @@ fun ExplorerScreen(viewModel: ConduitViewModel) {
                         Icon(Icons.Default.PushPin, "Pin", tint = if (allPinned) Color(0xFFFFD740) else Color.White)
                     }
                     IconButton(onClick = { 
-                        selectedFiles.forEach { viewModel.askAiAboutFile(java.io.File(it.path)) }
+                        viewModel.askAiAboutSelectedItems(context, selectedFiles.toList())
                         viewModel.clearSelection()
                     }) {
                         Icon(Icons.Default.AutoAwesome, "Consult AI", tint = Color(0xFF00E5FF))
@@ -791,23 +805,23 @@ fun ExplorerScreen(viewModel: ConduitViewModel) {
                                     HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
                                 }
                             }
+                            DropdownMenuItem(
+                                text = { Text("Copy") },
+                                leadingIcon = { Icon(Icons.Default.ContentCopy, null, modifier = Modifier.size(18.dp)) },
+                                onClick = {
+                                    viewModel.prepareTransfer(isMove = false)
+                                    showMoreMenu = false
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Move") },
+                                leadingIcon = { Icon(Icons.Default.DriveFileMove, null, modifier = Modifier.size(18.dp)) },
+                                onClick = {
+                                    viewModel.prepareTransfer(isMove = true)
+                                    showMoreMenu = false
+                                }
+                            )
                             if (!hasVirtualSelection) {
-                                DropdownMenuItem(
-                                    text = { Text("Copy") },
-                                    leadingIcon = { Icon(Icons.Default.ContentCopy, null, modifier = Modifier.size(18.dp)) },
-                                    onClick = {
-                                        viewModel.prepareTransfer(isMove = false)
-                                        showMoreMenu = false
-                                    }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("Move") },
-                                    leadingIcon = { Icon(Icons.Default.DriveFileMove, null, modifier = Modifier.size(18.dp)) },
-                                    onClick = {
-                                        viewModel.prepareTransfer(isMove = true)
-                                        showMoreMenu = false
-                                    }
-                                )
                                 DropdownMenuItem(
                                     text = { Text("Compress") },
                                     leadingIcon = { Icon(Icons.Default.FolderZip, null, modifier = Modifier.size(18.dp)) },
@@ -816,8 +830,8 @@ fun ExplorerScreen(viewModel: ConduitViewModel) {
                                         showCompressDialog = true
                                     }
                                 )
-                                HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
                             }
+                            HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
                             DropdownMenuItem(
                                 text = { Text("Select All") },
                                 leadingIcon = { Icon(Icons.Default.SelectAll, null, modifier = Modifier.size(18.dp)) },
@@ -826,21 +840,23 @@ fun ExplorerScreen(viewModel: ConduitViewModel) {
                                     showMoreMenu = false
                                 }
                             )
-                            DropdownMenuItem(
-                                text = { Text("Share") }, 
-                                leadingIcon = { Icon(Icons.Default.Share, null, modifier = Modifier.size(18.dp)) },
-                                onClick = {
-                                    showMoreMenu = false
-                                    selectedFiles.firstOrNull()?.let {
-                                        val f = java.io.File(it.path)
-                                        val intent = Intent(Intent.ACTION_SEND)
-                                        intent.type = "*/*"
-                                        intent.putExtra(Intent.EXTRA_STREAM, androidx.core.content.FileProvider.getUriForFile(context, "${context.packageName}.provider", f))
-                                        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                        context.startActivity(Intent.createChooser(intent, "Share File"))
+                            if (!hasVirtualSelection) {
+                                DropdownMenuItem(
+                                    text = { Text("Share") }, 
+                                    leadingIcon = { Icon(Icons.Default.Share, null, modifier = Modifier.size(18.dp)) },
+                                    onClick = {
+                                        showMoreMenu = false
+                                        selectedFiles.firstOrNull()?.let {
+                                            val f = java.io.File(it.path)
+                                            val intent = Intent(Intent.ACTION_SEND)
+                                            intent.type = "*/*"
+                                            intent.putExtra(Intent.EXTRA_STREAM, androidx.core.content.FileProvider.getUriForFile(context, "${context.packageName}.provider", f))
+                                            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                            context.startActivity(Intent.createChooser(intent, "Share File"))
+                                        }
                                     }
-                                }
-                            )
+                                )
+                            }
                             val allFavorited = selectedFiles.isNotEmpty() && selectedFiles.all { it.path in viewModel.favoritePaths }
                             DropdownMenuItem(
                                 text = { Text(if (allFavorited) "Unfavourite" else "Favourite") }, 
@@ -969,9 +985,17 @@ fun ExplorerScreen(viewModel: ConduitViewModel) {
         }
         val inFolderDest = viewModel.explorerCategory == "Internal Storage" || viewModel.explorerCategory == "Downloads"
         val destFolderName = if (viewModel.explorerPath.contains("!/")) {
-            java.io.File(viewModel.explorerPath.substringBefore("!/")).parentFile?.name?.ifEmpty { "Storage" } ?: "Storage"
+            java.io.File(ZipArchiveManager.getRootArchivePath(viewModel.explorerPath)).parentFile?.name?.ifEmpty { "Storage" } ?: "Storage"
         } else {
             java.io.File(viewModel.explorerPath).name.ifEmpty { "Storage" }
+        }
+        val transferDestFolderName = if (viewModel.explorerPath.contains("!/")) {
+            val (layer, rawInt) = ZipArchiveManager.splitVirtualPath(viewModel.explorerPath)
+            val normInt = ZipArchiveManager.normalizeEntryPath(rawInt)
+            if (normInt.isNotEmpty()) normInt.substringAfterLast('/')
+            else layer.substringAfterLast('/')
+        } else {
+            destFolderName
         }
 
         // Sticky Unarchive Bar
@@ -1036,8 +1060,8 @@ fun ExplorerScreen(viewModel: ConduitViewModel) {
             val itemWord = if (transferCount == 1) "item" else "items"
             val actionTitle = when {
                 !inFolderDest -> "Open a folder to paste ($transferCount)"
-                isMove -> "Move $transferCount $itemWord into $destFolderName?"
-                else -> "Copy $transferCount $itemWord into $destFolderName?"
+                isMove -> "Move $transferCount $itemWord into $transferDestFolderName?"
+                else -> "Copy $transferCount $itemWord into $transferDestFolderName?"
             }
             val buttonColor = if (isMove) Color(0xFFFFD740) else Color(0xFF00E5FF)
 
@@ -1142,6 +1166,143 @@ fun ExplorerScreen(viewModel: ConduitViewModel) {
                     }
                 }
             }
+        }
+        // Sticky Repack Archive Bar
+        var showDiscardZipConfirm by remember { mutableStateOf(false) }
+        val showRepackBar = viewModel.hasUnsavedZipChanges &&
+            selectedFiles.isEmpty() &&
+            !viewModel.isExtractionMode &&
+            !viewModel.isTransferMode &&
+            !viewModel.isShareSaveMode
+
+        androidx.compose.animation.AnimatedVisibility(
+            visible = showRepackBar,
+            enter = slideInVertically(initialOffsetY = { it }),
+            exit = slideOutVertically(targetOffsetY = { it }),
+            modifier = Modifier.align(Alignment.BottomCenter).padding(16.dp)
+        ) {
+            val modRootName = viewModel.modifiedZipRootPath?.let { java.io.File(it).name } ?: "archive.zip"
+            val editCount = viewModel.modifiedZipChangeCount
+            Surface(
+                color = Color(0xFF1F2937),
+                shape = RoundedCornerShape(24.dp),
+                tonalElevation = 12.dp,
+                modifier = Modifier.fillMaxWidth(),
+                border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFFFFD740).copy(alpha = 0.6f))
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = modRootName,
+                            color = Color.White,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "$editCount unsaved ${if (editCount == 1) "edit" else "edits"}",
+                            color = Color(0xFFFFD740),
+                            fontSize = 11.sp
+                        )
+                    }
+                    TextButton(
+                        onClick = { showDiscardZipConfirm = true },
+                        modifier = Modifier.padding(end = 4.dp)
+                    ) {
+                        Text("Discard", color = Color(0xFFFF5252))
+                    }
+                    Button(
+                        onClick = { viewModel.showSaveZipDialog = true },
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFFFD740))
+                    ) {
+                        Text("Save Zip", color = Color.Black, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+
+        if (showDiscardZipConfirm) {
+            AlertDialog(
+                onDismissRequest = { showDiscardZipConfirm = false },
+                title = { Text("Discard archive edits?") },
+                text = { Text("All staged edits, renames, moves, and deletions for this archive will be dropped.") },
+                confirmButton = {
+                    TextButton(onClick = {
+                        showDiscardZipConfirm = false
+                        viewModel.discardZipChanges(context)
+                    }) {
+                        Text("Discard", color = Color.Red)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showDiscardZipConfirm = false }) {
+                        Text("Keep Editing")
+                    }
+                }
+            )
+        }
+
+        if (viewModel.showSaveZipDialog && viewModel.modifiedZipRootPath != null) {
+            val rootZipPath = viewModel.modifiedZipRootPath!!
+            val suggested = remember(rootZipPath) { viewModel.suggestRepackedZipName(rootZipPath) }
+            val dotIdx = suggested.lastIndexOf('.')
+            val initialSel = if (dotIdx > 0) TextRange(0, dotIdx) else TextRange(0, suggested.length)
+            var outNameState by remember(suggested) {
+                mutableStateOf(TextFieldValue(suggested, initialSel))
+            }
+            val saveFocus = remember { FocusRequester() }
+            LaunchedEffect(Unit) {
+                kotlinx.coroutines.delay(100)
+                try { saveFocus.requestFocus() } catch (_: Exception) {}
+            }
+            val submitSaveZip = {
+                val entered = outNameState.text.trim()
+                if (entered.isNotEmpty()) {
+                    viewModel.saveRepackedZip(context, entered)
+                }
+            }
+            AlertDialog(
+                onDismissRequest = { viewModel.showSaveZipDialog = false },
+                title = {
+                    Column {
+                        Text("Save Repacked ZIP")
+                        Text(
+                            text = "Original '${java.io.File(rootZipPath).name}' stays untouched as backup",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color(0xFF69F0AE)
+                        )
+                    }
+                },
+                text = {
+                    TextField(
+                        value = outNameState,
+                        onValueChange = { outNameState = it },
+                        label = { Text("New archive filename") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(onDone = { submitSaveZip() }),
+                        modifier = Modifier.fillMaxWidth().focusRequester(saveFocus)
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        onClick = { submitSaveZip() },
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFFFD740))
+                    ) {
+                        Text("Save New Zip", color = Color.Black, fontWeight = FontWeight.Bold)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { viewModel.showSaveZipDialog = false }) {
+                        Text("Cancel")
+                    }
+                }
+            )
         }
         if (viewModel.showAppChooserDialog && viewModel.pendingOpenFile != null) {
             val file = viewModel.pendingOpenFile!!
